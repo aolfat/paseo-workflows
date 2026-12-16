@@ -5,7 +5,7 @@ import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
-import { runOptionsSchema } from "../shared/run";
+import { agentLocation, runOptionsSchema, type RunAgent } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { editorHtml } from "./editor.generated";
 
@@ -196,9 +196,11 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
         try {
           if (data.type === "run.agents") {
             const result = await client.agents.list({ filter: { workspaceId, statuses: ["idle", "running"] }, page: { limit: 100 } });
-            frame.current?.postMessage({ type: "run.agents", agents: result.entries.map(({ agent }) => ({
+            const agents = result.entries.map(({ agent, project }): RunAgent => ({
               id: agent.id, label: agent.title || agent.id, running: agent.status === "running",
-            })) });
+              location: agentLocation(agent.cwd, project.checkout.currentBranch),
+            }));
+            frame.current?.postMessage({ type: "run.agents", agents });
             return;
           }
           if (data.type === "run.start") {

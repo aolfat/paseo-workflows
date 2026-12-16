@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { exampleWorkflow } from "../shared/workflow.ts";
-import { runOptionsSchema } from "../shared/run.ts";
+import { agentLocation, agentOptionLabel, runOptionsSchema } from "../shared/run.ts";
 import { deleteWorkflow, restoreWorkflowVersion } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
@@ -588,4 +588,16 @@ test("sends a choice request to Decisions and validates the returned value", asy
   assert.deepEqual(await judge.decide(step, "A plan.", signal), { outcomeId: "fail", confidence: 0.9 });
   choice = "Unexpected";
   await assert.rejects(judge.decide(step, "A plan.", signal), /did not return a configured workflow outcome/);
+});
+
+test("labels run agents with their folder and branch", () => {
+  assert.equal(agentLocation("/Users/me/code/pr-review-sandbox/", "feat/refunds"), "pr-review-sandbox (feat/refunds)");
+  assert.equal(agentLocation("C:\\code\\notes", null), "notes");
+  assert.equal(agentLocation("/", "main"), undefined);
+  assert.equal(agentOptionLabel({ id: "a", label: "Review run", location: "pr-review-sandbox (feat/refunds)", running: true }),
+    "Review run · pr-review-sandbox (feat/refunds) · running");
+  assert.equal(agentOptionLabel({ id: "a", label: "paseo plugin install git:example/paseo-workflows", running: false }),
+    "paseo plugin install gi…");
+  assert.equal(agentLocation("/code/a-very-long-checkout-folder-name-here", "fix/a-very-long-branch-name-for-the-layout"),
+    "a-very-long-checkout-fo… (fix/a-very-long-branch-…)");
 });

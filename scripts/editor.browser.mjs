@@ -140,7 +140,7 @@ test("edits input and output schemas and sends typed values from the start form"
           window.saved = data.workflow;
           reply({ type: "workflow.saved", ok: true });
         }
-        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A" }] });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "agent-a", label: "Agent A", location: "pr-review-sandbox (feat/refunds)" }] });
         if (data.type === "run.start") window.started = data.options;
       });
     </script>
@@ -165,6 +165,10 @@ test("edits input and output schemas and sends typed values from the start form"
   await page.waitForFunction(() => window.saved);
   assert.deepEqual(await page.evaluate(() => window.saved.inputSchema), schema);
   await frame.getByRole("button", { name: "Run", exact: true }).click();
+  const agent = frame.getByRole("combobox", { name: "Agent" });
+  await agent.locator("option", { hasText: "Agent A" }).waitFor({ state: "attached" });
+  assert.equal(await agent.locator("option:checked").textContent(),
+    "Agent A · pr-review-sandbox (feat/refunds)");
   const start = frame.getByRole("button", { name: "Start workflow" });
   assert.equal(await start.isDisabled(), true);
   await frame.getByRole("spinbutton", { name: "Pull request" }).fill("2923");

@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
-import { isRunning, runSummarySchema, type RunSummary } from "../shared/run";
+import { agentOptionLabel, isRunning, runSummarySchema, type RunAgent, type RunSummary } from "../shared/run";
 import { stepTypes, waitsForTurnOnEntry, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
 import { inputFields, readInputFields } from "../shared/inputs";
 
 const send = (message: object) => window.parent.postMessage(message, "*");
-type Agent = { id: string; label: string; running: boolean };
 
 export function RunPanel({ workflow, saved, preferredAgent, close }: {
   workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void;
 }) {
-  const [agents, setAgents] = useState<Agent[] | null>(null);
+  const [agents, setAgents] = useState<RunAgent[] | null>(null);
   const [agentId, setAgentId] = useState(preferredAgent ?? "");
   const [stepId, setStepId] = useState(() => workflow.steps.find(({ kind }) => kind === "start")?.id ?? "");
   const [silent, setSilent] = useState(false);
@@ -25,7 +24,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
     function onMessage({ source, data }: MessageEvent) {
       if (source !== window.parent) return;
       if (data?.type === "run.agents" && Array.isArray(data.agents)) {
-        const found = data.agents as Agent[];
+        const found = data.agents as RunAgent[];
         setAgents(found);
         setAgentId((previous) => found.some(({ id }) => id === previous) ? previous : found.length === 1 ? found[0].id : "");
       }
@@ -77,7 +76,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close }: {
         setError("");
       }}>
         <option value="">{agents ? (agents.length ? "Choose an agent…" : "No open agents") : "Loading agents…"}</option>
-        {agents?.map(({ id, label, running: busy }) => <option key={id} value={id}>{label}{busy ? " · running" : ""}</option>)}
+        {agents?.map((agent) => <option key={agent.id} value={agent.id}>{agentOptionLabel(agent)}</option>)}
       </select>
       <label className="field">Start at<select value={stepId} onChange={(event) => setStepId(event.target.value)}>
         {workflow.steps.map((step) => <option key={step.id} value={step.id}>{step.title || stepTypes[step.kind].label}</option>)}

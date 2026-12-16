@@ -96,3 +96,14 @@ export type RunSummary = z.output<typeof runSummarySchema>;
 export type StoredRun = z.output<typeof storedRunSchema>;
 export type RunEvent = z.output<typeof runEventSchema>;
 export const isRunning = (status: RunSummary["status"]) => status === "waiting" || status === "judging" || status === "awaiting-input";
+
+/** An open agent offered in the run panel. `location` names the folder it works in, and its branch when known. */
+export type RunAgent = { id: string; label: string; running: boolean; location?: string };
+const shorten = (text: string, max: number) => text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text;
+export function agentLocation(cwd: string, branch?: string | null) {
+  const folder = cwd.split(/[\\/]/).filter(Boolean).pop();
+  if (!folder) return undefined;
+  return branch ? `${shorten(folder, 24)} (${shorten(branch, 24)})` : shorten(folder, 24);
+}
+export const agentOptionLabel = ({ label, location, running }: RunAgent) =>
+  [shorten(label, 24), location, running ? "running" : ""].filter(Boolean).join(" · ");

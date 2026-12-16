@@ -137,6 +137,7 @@ input:not([type=checkbox]), textarea, select {
 }
 textarea { min-height: 82px; resize: vertical; }
 input::placeholder, textarea::placeholder { color: var(--faint); opacity: 1; }
+select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .header-actions select { width: 180px; }
 .judge { display: flex; align-items: center; gap: 8px; padding: 8px 9px; border: 1px solid #3b5050; border-radius: 7px; color: #c9e1da; background: #243332; font-size: 11px; }
 .judge strong { color: #a1e8cf; }
