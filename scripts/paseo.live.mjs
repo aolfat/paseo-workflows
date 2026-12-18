@@ -7,14 +7,15 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { parseEnv, promisify } from "node:util";
 import { test } from "node:test";
 import { chromium } from "playwright";
+import { createWorkflow, exampleWorkflow, stepTypes } from "../shared/workflow.ts";
 
 const exec = promisify(execFile);
 const project = fileURLToPath(new URL("../", import.meta.url));
 
-test("Paseo verifies credentials, runs in the open session, and keeps both run logs", { timeout: 115000 }, async (t) => {
+test("Paseo runs workflows and recovers a checkpoint and decision across chats", { timeout: 210000 }, async (t) => {
   assert(process.env.OPENAI_API_KEY || process.env.WORKFLOWS_OPENAI_ENV_FILE,
     "Set OPENAI_API_KEY or WORKFLOWS_OPENAI_ENV_FILE for the isolated daemon.");
   const directory = await mkdtemp(join(tmpdir(), "workflows-live-"));
@@ -22,15 +23,26 @@ test("Paseo verifies credentials, runs in the open session, and keeps both run l
   const home = join(directory, "daemon");
   const state = join(directory, "workflows");
   const cwd = join(directory, "workspace");
-  await mkdir(cwd);
-  const testEnv = join(directory, "openai.env");
-  const envFile = process.env.WORKFLOWS_OPENAI_ENV_FILE ? resolve(process.env.WORKFLOWS_OPENAI_ENV_FILE) : testEnv;
-  if (envFile === testEnv) {
-    await writeFile(testEnv, `OPENAI_API_KEY=${JSON.stringify(process.env.OPENAI_API_KEY)}\n`, { mode: 0o600 });
-    t.after(() => rm(testEnv, { force: true }));
-  }
+  await Promise.all([mkdir(cwd), mkdir(state)]);
+  const recovery = createWorkflow("recover-checkpoint", "Checkpoint recovery");
+  const consent = { ...stepTypes.checkpoint.create({ id: "consent", title: "Approve fixture", position: { x: 0, y: 220 } }),
+    message: "Approve the synthetic checkpoint test.", approved: "agent", declined: "end" };
+  recovery.steps.push(consent);
+  recovery.steps.find(({ id }) => id === "agent").input = "Reply exactly CHECKPOINT_OK. Use no tools. Recorded approval {{approval.consent}}.";
+  const decision = recovery.steps.find(({ id }) => id === "decision");
+  decision.prompt = "Pass only when the final assistant answer is CHECKPOINT_OK.";
+  decision.outcomes.find(({ id }) => id === "fail").target = "end";
+  await writeFile(join(state, "definitions.json"), JSON.stringify([exampleWorkflow(), recovery]));
+  const key = process.env.WORKFLOWS_OPENAI_ENV_FILE
+    ? parseEnv(await readFile(resolve(process.env.WORKFLOWS_OPENAI_ENV_FILE), "utf8")).OPENAI_API_KEY : process.env.OPENAI_API_KEY;
+  assert(key, "The test credential file needs OPENAI_API_KEY.");
+  const envFile = join(directory, "openai.env");
+  const goodCredential = `OPENAI_API_KEY=${JSON.stringify(key)}\n`;
+  const badCredential = "OPENAI_API_KEY=invalid-workflows-integration-test\n";
+  await writeFile(envFile, goodCredential, { mode: 0o600 });
+  t.after(() => rm(envFile, { force: true }));
   const invalidEnv = join(directory, "invalid.env");
-  await writeFile(invalidEnv, "OPENAI_API_KEY=invalid-workflows-integration-test\n");
+  await writeFile(invalidEnv, badCredential);
   const host = `127.0.0.1:${await freePort()}`;
   const env = { ...process.env, WORKFLOWS_STATE_DIR: state };
   for (const key of ["PASEO_AGENT_ID", "PASEO_WORKSPACE_ID", "PASEO_HOST", "OPENAI_API_KEY", "WORKFLOWS_OPENAI_ENV_FILE"]) delete env[key];
@@ -155,13 +167,61 @@ test("Paseo verifies credentials, runs in the open session, and keeps both run l
   assert.deepEqual(decisions.map(({ outcome, nextStepId }) => [outcome.id, nextStepId]), [["fail", "retry"], ["pass", "end"]]);
   for (const decision of decisions) {
     assert.ok(decision.turnId);
-    const index = result.events.findIndex(({ id }) => id === decision.id);
     const events = eventLog.getByRole("region", { name: "Events", exact: true });
-    await events.getByRole("button").nth(index).click();
+    await events.getByRole("button").filter({ hasText: decision.text }).press("Enter");
     const details = eventLog.getByRole("region", { name: "Selected event" });
     await details.getByText(decision.turnId, { exact: true }).waitFor();
     await details.getByText("Next step", { exact: true }).waitFor();
   }
+
+  await page.goto(session.href);
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Choose Checkpoint recovery", exact: true }).click();
+  await page.getByRole("button", { name: "Start at Approve fixture · Run now", exact: true }).click();
+  const pending = await terminalRun(runFile, second.id);
+  assert.equal(pending.status, "awaiting-input");
+  assert.equal(JSON.parse(await remote("plugin", "reload", "workflows", "--json")).status, "running");
+  const coordinator = JSON.parse(await remote("agent", "run", "--provider", "codex", "--workspace", workspace.workspaceId,
+    "--title", "Workflow approval chat", "--wait-timeout", "20s", "--json",
+    `Call workflows_pending with agentId ${agent.agentId}. Reply with the pending run ID only. Use no other tools.`));
+  const coordinatorUrl = new URL(session);
+  coordinatorUrl.searchParams.set("open", `agent:${coordinator.agentId}`);
+  await page.goto(coordinatorUrl.href);
+  await page.getByText(pending.id, { exact: true }).waitFor();
+  await page.getByRole("button", { name: "Run workflow", exact: true }).click();
+  await page.getByRole("button", { name: "Pending workflow actions", exact: true }).click();
+  await page.getByRole("button", { name: /Checkpoint recovery.*Awaiting input/ }).click();
+  const approve = page.getByRole("button", { name: "Approve and continue", exact: true });
+  await approve.waitFor({ timeout: 15000 }).catch(async (error) => {
+    t.diagnostic((await page.locator("body").innerText()).slice(-1600));
+    throw error;
+  });
+  assert.equal((await terminalRun(runFile)).checkpoint.id, pending.checkpoint.id);
+  await rm(envFile);
+  await approve.click();
+  await page.getByText(/Paseo could not read the OpenAI env file/).first().waitFor();
+  assert.equal((await terminalRun(runFile)).checkpoint.id, pending.checkpoint.id);
+  await writeFile(envFile, badCredential, { mode: 0o600 });
+  await approve.click();
+  await page.getByText("Workflow continued.", { exact: true }).waitFor();
+  const failed = await terminalRun(runFile);
+  assert.equal(failed.id, pending.id);
+  assert.equal(failed.status, "error");
+  assert.equal(failed.stepId, "decision");
+  assert.match(failed.events.at(-1).text, /HTTP 401/);
+  assert.deepEqual(failed.approvalReceipts.consent, { source: "paseo-client", choice: "approved", runId: pending.id,
+    stepId: "consent", checkpointId: pending.checkpoint.id, scope: consent.message, response: "" });
+  await writeFile(envFile, goodCredential, { mode: 0o600 });
+  await page.getByRole("button", { name: "Back to pending actions", exact: true }).click();
+  await page.getByRole("button", { name: /Checkpoint recovery.*Decision can retry/ }).click();
+  await page.getByRole("button", { name: "Retry decision", exact: true }).click();
+  await page.getByText("Workflow continued.", { exact: true }).waitFor();
+  const recovered = await terminalRun(runFile);
+  assert.equal(recovered.id, pending.id);
+  assert.equal(recovered.status, "completed");
+  assert.equal(recovered.events.filter(({ text }) => text === "Agent turn completed.").length, 1);
+  assert.match(recovered.events.find(({ messageId, prompt }) => messageId && prompt).prompt, /"source":"paseo-client"/);
+  assert.equal(recovered.events.find(({ outcome }) => outcome).outcome.id, "pass");
   assert.deepEqual(pageErrors, []);
   if (process.env.WORKFLOWS_SCREENSHOT) await page.screenshot({ path: process.env.WORKFLOWS_SCREENSHOT });
   await page.close();

@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { checkpointReplySchema, historyLogSchema, historyPageSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
+import { handoffInput, resumeInput, sharedRunInfoSchema, checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
 import { versionNumber, workflowRevision, workflowVersionSchema, workflowVersionsSchema } from "./versions.ts";
 
@@ -10,13 +10,14 @@ export const verifyCredentials = defineRpc({
   input: z.object({ envFile: z.string().trim().min(1).max(4096) }),
   output: z.object({ daemonOverride: z.boolean() }),
 });
+const listedWorkflow = workflowSchema.safeExtend({ revision: workflowRevision });
 export const listWorkflows = defineRpc({
-  name: "workflows.list", input: z.object({}), output: z.array(workflowSchema),
+  name: "workflows.list", input: z.object({}), output: z.array(listedWorkflow),
 });
 export const saveWorkflow = defineRpc({
   name: "workflows.save",
   input: z.object({ workflow: workflowSchema, previous: workflowSchema.nullable() }),
-  output: workflowSchema,
+  output: listedWorkflow,
 });
 export const deleteWorkflow = defineRpc({
   name: "workflows.delete",
@@ -33,13 +34,16 @@ export const getWorkflowVersion = defineRpc({
 export const restoreWorkflowVersion = defineRpc({
   name: "versions.restore",
   input: getWorkflowVersion.input.extend({ revision: workflowRevision, confirmed: z.literal(true) }),
-  output: workflowSchema,
+  output: listedWorkflow,
 });
 export const startWorkflow = defineRpc({
-  name: "runs.start", input: runOptionsSchema, output: runSummarySchema,
+  name: "runs.start", input: runOptionsSchema.extend({ revision: workflowRevision }), output: runSummarySchema,
 });
 export const getRun = defineRpc({
   name: "runs.get", input: agentInput, output: runSummarySchema.nullable(),
+});
+export const listPendingRuns = defineRpc({
+  name: "runs.pending", input: pendingRunsInput, output: pendingRunsSchema,
 });
 export const stopRun = defineRpc({
   name: "runs.stop",
@@ -48,6 +52,9 @@ export const stopRun = defineRpc({
 });
 export const answerCheckpoint = defineRpc({
   name: "runs.checkpoint", input: checkpointReplySchema, output: runSummarySchema,
+});
+export const retryWorkflowDecision = defineRpc({
+  name: "runs.retry-decision", input: retryDecisionSchema, output: runSummarySchema,
 });
 export const listRunHistory = defineRpc({
   name: "history.list",
@@ -63,4 +70,14 @@ export const reviewDecision = defineRpc({
   name: "history.review",
   input: getRunLog.input.extend({ eventId: z.string().uuid(), prompt: z.string().trim().min(1).max(20000).optional() }),
   output: z.object({ text: z.string(), confidence: z.number().optional() }),
+});
+
+export const listSharedRuns = defineRpc({
+  name: "runs.shared", input: versionTarget, output: z.array(sharedRunInfoSchema),
+});
+export const resumeRun = defineRpc({
+  name: "runs.resume", input: resumeInput, output: runSummarySchema,
+});
+export const requestHandoff = defineRpc({
+  name: "runs.handoff", input: handoffInput, output: runSummarySchema,
 });

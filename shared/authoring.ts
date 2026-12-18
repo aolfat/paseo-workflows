@@ -1,4 +1,4 @@
-import { loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
+import { loopBody, loopFields, loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
 import { inputFields, inputText } from "./inputs.ts";
 import type { z } from "zod";
 
@@ -74,7 +74,7 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   while (current) {
     spine.push(current);
     const choices = forward(current);
-    const preferred = current.kind === "decision" ? current.primaryOutcome : undefined;
+    const preferred = current.kind === "decision" ? current.primaryOutcome : current.kind === "foreach" ? "next" : undefined;
     const picked = choices.find(({ id }) => id === preferred);
     const continuations = choices.filter(({ step }) => step.kind !== "end" && step.kind !== "retry");
     if (picked || continuations.length <= 1) {
@@ -139,16 +139,23 @@ function compactLayout(workflow: Workflow, loops: Set<string>, rank: (id: string
   }) };
 }
 
-const variable = /\{\{\s*(input\.[\w-]+|step\.[\w-]+\.[\w-]+)\s*\}\}/g;
+const variable = /\{\{\s*((?:input|approval)\.[\w-]+|step\.[\w-]+\.[\w-]+(?:\.[\w-]+)*)\s*\}\}/g;
+const listReference = /^(?:input\.[\w-]+|step\.[\w-]+\.[\w-]+)$/;
 
-export function renderText(text: string, inputs: InputValues, results: Record<string, Record<string, string>>,
-  format?: (name: string, value: InputValue) => string) {
+export function renderText(text: string, inputs: InputValues, results: Record<string, InputValues>,
+  format?: (name: string, value: InputValue) => string, approvals: InputValues = {}) {
   const rendered = text.replace(variable, (_, name: string) => {
-    const [kind, id, field] = name.split(".");
+    const [kind, id, field, ...path] = name.split(".");
+    if (kind === "approval") {
+      const receipt = Object.hasOwn(approvals, id) ? approvals[id] : null;
+      return format ? format(name, receipt) : inputText(receipt);
+    }
     const values = kind === "input" ? inputs : Object.hasOwn(results, id) ? results[id] : {};
     const key = kind === "input" ? id : field;
     if (!Object.hasOwn(values, key)) throw new Error(`No value is available for ${name}.`);
-    const value = values[key];
+    // A missing property inside a value renders as blank, so one item without a field does not stop the run.
+    const value = path.reduce<InputValue>((current, part) => current && typeof current === "object" && !Array.isArray(current)
+      && Object.hasOwn(current, part) ? current[part] : "", values[key]);
     return format ? format(name, value) : inputText(value);
   });
   if (!format && rendered.length > 50000) throw new Error("The rendered step text exceeds 50,000 characters.");
@@ -162,6 +169,31 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const steps = new Map(workflow.steps.map((step) => [step.id, step]));
   const inputs = new Set(inputFields(workflow).map(({ name }) => name));
+  function canReach(target: string, skip: (step: Step) => boolean) {
+    const seen = new Set<string>();
+    const toVisit = root ? [root] : [];
+    while (toVisit.length) {
+      const id = toVisit.pop()!;
+      const step = steps.get(id);
+      if (!step || seen.has(id)) continue;
+      if (id === target) return true;
+      if (skip(step)) continue;
+      seen.add(id);
+      for (const route of routes(step)) if (route.target) toVisit.push(route.target);
+    }
+    return false;
+  }
+  function reference(name: string) {
+    const [kind, source, field] = name.split(".");
+    const producer = steps.get(source);
+    const producesField = (producer?.kind === "agent" || producer?.kind === "delegate") &&
+      (producer.outputSchema ? Object.hasOwn(producer.outputSchema.properties ?? {}, field) : producer.outputs?.includes(field));
+    const declared = kind === "input" ? inputs.has(source) : producesField
+      || producer?.kind === "foreach" && loopFields(producer).includes(field)
+      || producer?.kind === "checkpoint" && (["choice", "response"].includes(field)
+        || Object.hasOwn(producer.inputSchema?.properties ?? {}, field));
+    return { kind, source, producer, producesField, declared };
+  }
   if (!workflow.title.trim()) diagnostics.push({ severity: "error", message: "Give the workflow a name." });
   while (pending.length) {
     const id = pending.pop()!;
@@ -178,15 +210,43 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
       }
     }
     if (step.kind === "checkpoint" && !step.message.trim()) error(`Describe what "${step.title}" needs approved.`);
-    const text = step.kind === "agent" ? step.input : step.kind === "decision" ? step.prompt
+    if (step.kind === "delegate" && !step.input.trim()) error(`Add instructions for "${step.title}".`);
+    if (step.kind === "await") {
+      if (!step.delegates.length || new Set(step.delegates).size !== step.delegates.length) {
+        error(`Choose distinct delegates for "${step.title}".`);
+      }
+      for (const delegate of step.delegates) {
+        const producer = steps.get(delegate);
+        if (producer?.kind !== "delegate") error(`"${step.title}" refers to a missing delegate ${delegate}.`);
+        else if (canReach(id, (candidate) => candidate.id === delegate)) {
+          error(`Launch "${producer.title}" on every path to "${step.title}".`);
+        }
+      }
+    }
+    const text = step.kind === "agent" || step.kind === "delegate" ? step.input : step.kind === "decision" ? step.prompt
       : step.kind === "retry" || step.kind === "checkpoint" ? step.message : "";
+    if (step.kind === "foreach") {
+      if (!step.items.trim()) error(`Choose the list that "${step.title}" repeats over.`);
+      else if (!listReference.test(step.items) || !reference(step.items).declared) {
+        error(`"${step.title}" repeats over undeclared value ${step.items}.`);
+      }
+      const first = step.each ? steps.get(step.each) : undefined;
+      if (step.parallel) {
+        if (step.each && (first?.kind !== "delegate" || first.next !== step.id)) {
+          error(`To run "${step.title}" in parallel, connect Each item to one Delegate step that routes back to it.`);
+        }
+      } else if (step.each && !loopBody(workflow, step).returns) error(`Connect the last step for each item back to "${step.title}".`);
+    }
     for (const [, name] of text.matchAll(variable)) {
-      const [kind, source, field] = name.split(".");
-      const producer = steps.get(source);
-      if (kind === "input" ? !inputs.has(source)
-        : !(producer?.kind === "agent" && producer.outputs?.includes(field))
-          && !(producer?.kind === "checkpoint" && ["choice", "response"].includes(field))) {
+      const { kind, source, producer, producesField, declared } = reference(name);
+      if (kind === "approval") {
+        if (producer?.kind !== "checkpoint") error(`"${step.title}" refers to a missing checkpoint ${source}.`);
+      } else if (!declared) {
         error(`"${step.title}" refers to undeclared value ${name}.`);
+      }
+      if (kind === "step" && producer?.kind === "delegate" && producesField &&
+        canReach(id, (candidate) => candidate.kind === "await" && candidate.delegates.includes(source))) {
+        error(`Wait for "${producer.title}" before using its result in "${step.title}".`);
       }
     }
     for (const route of routes(step)) {

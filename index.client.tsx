@@ -17,7 +17,7 @@ function WorkflowList({ host, theme, open }: Pick<PluginPopoverProps, "host" | "
           <Pressable key={workflow.id} accessibilityRole="button"
             onPress={() => open(workflow.id)}
             style={{ paddingHorizontal: 9, paddingVertical: 10 }}>
-            <Text style={{ color: colors.foreground, fontSize: 14 }}>{workflow.title}</Text>
+            <Text style={{ color: colors.foreground, fontSize: 14 }}>{workflow.title}{workflow.visibility === "shared" ? " · Shared" : ""}</Text>
           </Pressable>,
         )}
         <Pressable accessibilityRole="button"

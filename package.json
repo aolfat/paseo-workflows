@@ -19,8 +19,11 @@
     "build": "node scripts/build.mjs",
     "test": "node --test scripts/*.test.mjs",
     "test:editor": "npm run build && node --test scripts/editor.browser.mjs",
+    "test:redis": "node --test scripts/redis.live.mjs",
+    "peer": "node scripts/peer.mjs",
     "test:live": "node --test scripts/openai.live.mjs",
-    "test:paseo": "npm run build && node --test --test-force-exit scripts/paseo.live.mjs"
+    "test:paseo": "npm run build && node --test --test-force-exit scripts/paseo.live.mjs",
+    "test:foreach": "npm run build && node --test --test-force-exit scripts/foreach.live.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",
@@ -40,6 +43,7 @@
   "type": "module",
   "dependencies": {
     "ajv": "8.20.0",
-    "ajv-formats": "3.0.1"
+    "ajv-formats": "3.0.1",
+    "redis": "6.4.0"
   }
 }

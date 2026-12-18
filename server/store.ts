@@ -6,8 +6,9 @@ import { historyLogSchema, historyRunSchema, isRunning, storedRunSchema, type St
 import { workflowSchema, type Workflow } from "../shared/workflow.ts";
 import { workflowVersionSchema, type WorkflowVersion } from "../shared/versions.ts";
 import { historyInputValue, historyRedactor, historyValues } from "./evidence.ts";
-import { compileInputSchema } from "./inputs.ts";
+import { validateWorkflowSchemas } from "./inputs.ts";
 
+const catalogName = "definitions.json";
 const definitionsSchema = z.array(workflowSchema).max(100);
 const catalogSchema = z.object({
   format: z.literal(1),
@@ -16,7 +17,14 @@ const catalogSchema = z.object({
 });
 type Catalog = z.output<typeof catalogSchema>;
 
-export class Store {
+/** Where the store keeps its named JSON documents: files by default, or Redis (server/redis-store.ts). */
+export interface StoreBackend {
+  read(name: string): unknown;
+  write(name: string, value: unknown): void;
+  list(): string[];
+}
+
+export class FileBackend implements StoreBackend {
   private readonly directory: string;
 
   constructor(directory: string) {
@@ -24,17 +32,49 @@ export class Store {
     mkdirSync(directory, { mode: 0o700, recursive: true });
   }
 
+  read(name: string) { return read(join(this.directory, name)); }
+  write(name: string, value: unknown) { write(join(this.directory, name), value); }
+  list() { return readdirSync(this.directory); }
+}
+
+export class Store {
+  private readonly backend: StoreBackend;
+
+  private readonly shared: boolean;
+
+  constructor(location: string | StoreBackend, shared = false) {
+    this.shared = shared;
+    this.backend = typeof location === "string" ? new FileBackend(location) : location;
+  }
+
   definitions(seed: () => Workflow[]) {
     return this.catalog(seed).workflows;
   }
 
+  listedDefinitions(seed: () => Workflow[]) {
+    const catalog = this.catalog(seed);
+    return catalog.workflows.map((workflow) => ({
+      ...workflow, revision: this.versionedDefinition(workflow.id, catalog).revision,
+    }));
+  }
+
   private catalog(seed: () => Workflow[]): Catalog {
-    const path = join(this.directory, "definitions.json");
-    const stored = read(path);
-    if (stored !== undefined && !Array.isArray(stored)) return catalogSchema.parse(stored);
-    const workflows = definitionsSchema.parse(stored ?? seed());
-    if (stored === undefined) write(path, workflows);
-    return { format: 1, workflows, history: [] };
+    const stored = this.backend.read(catalogName);
+    const catalog: Catalog = stored !== undefined && !Array.isArray(stored)
+      ? catalogSchema.parse(stored)
+      : { format: 1, workflows: definitionsSchema.parse(stored ?? seed()), history: [] };
+    // Earlier Redis catalogs predate visibility. Their definitions and versions
+    // already live on the shared prefix. Local files are never migrated here.
+    if (this.shared) {
+      const shared = (workflow: Workflow) => workflow.visibility === "shared" ? workflow
+        : workflowSchema.parse({ ...workflow, visibility: "shared" });
+      catalog.workflows = catalog.workflows.map(shared);
+      for (const entry of catalog.history) {
+        for (const version of entry.versions) version.workflow = shared(version.workflow);
+      }
+    }
+    if (stored === undefined && catalog.workflows.length) this.backend.write(catalogName, catalog.workflows);
+    return catalog;
   }
 
   definition(id: string) {
@@ -42,8 +82,7 @@ export class Store {
     return { workflow, revision, version: versions.at(-1)!.version };
   }
 
-  private versionedDefinition(id: string) {
-    const catalog = this.catalog(() => []);
+  private versionedDefinition(id: string, catalog = this.catalog(() => [])) {
     const workflow = catalog.workflows.find((entry) => entry.id === id);
     if (!workflow) throw new Error("No saved workflow has that ID.");
     const versions = versionsFor(catalog, id, workflow);
@@ -83,7 +122,7 @@ export class Store {
       throw new Error("This workflow changed in another editor. Reopen it before saving.");
     }
     if (!workflow.title.trim()) throw new Error("Give the workflow a name.");
-    compileInputSchema(workflow.inputSchema);
+    validateWorkflowSchemas(workflow);
     if (current && restoredFrom === undefined && JSON.stringify(current) === JSON.stringify(workflow)) return current;
     const versions = versionsFor(catalog, workflow.id, current);
     const snapshot = { version: (versions.at(-1)?.version ?? 0) + 1, savedAt: new Date().toISOString(), restoredFrom, workflow };
@@ -107,30 +146,30 @@ export class Store {
   private writeCatalog(catalog: Catalog, workflows: Workflow[], id: string, versions: WorkflowVersion[]) {
     const history = [...catalog.history.filter((entry) => entry.id !== id), { id, versions }];
     // ponytail: one atomic file keeps the current definition and its history in sync. Move to transactional storage if histories outgrow it.
-    write(join(this.directory, "definitions.json"), catalogSchema.parse({ ...catalog, workflows, history }));
+    this.backend.write(catalogName, catalogSchema.parse({ ...catalog, workflows, history }));
   }
 
   get(agentId: string) {
-    const stored = read(this.runPath(agentId));
+    const stored = this.backend.read(this.runPath(agentId));
     return stored === undefined ? null : storedRunSchema.parse(stored);
   }
 
   put(run: StoredRun) {
-    write(this.runPath(run.agentId), run);
+    this.backend.write(this.runPath(run.agentId), run);
   }
 
   archive(run: StoredRun) {
-    write(this.archivePath(run.workflowId, run.id), describeLog(run));
+    this.backend.write(this.archivePath(run.workflowId, run.id), describeLog(run));
   }
 
   history(workflowId: string, cursor?: string) {
     const prefix = `history-${digest(workflowId)}-`;
     const entries = new Map<string, ReturnType<typeof describeRun>>();
     // ponytail: scan matching archives on demand. Add an index if a workflow accumulates many runs.
-    for (const file of readdirSync(this.directory)) {
-      const current = /^run-[a-f0-9]{64}\.json$/.test(file);
+    for (const file of this.backend.list()) {
+      const current = /^(run-[a-f0-9]{64}|shared-[a-f0-9-]{36})\.json$/.test(file);
       if (!current && !(file.startsWith(prefix) && file.endsWith(".json"))) continue;
-      const stored = read(join(this.directory, file));
+      const stored = this.backend.read(file);
       const run = current ? describeRun(storedRunSchema.parse(stored)) : historyRunSchema.parse(stored);
       if (run.workflowId === workflowId && (current || !entries.has(run.id))) entries.set(run.id, run);
     }
@@ -143,24 +182,31 @@ export class Store {
   }
 
   historyLog(workflowId: string, agentId: string, runId: string) {
-    const current = this.get(agentId);
-    const run = current?.id === runId ? describeLog(current) : historyLogSchema.optional().parse(read(this.archivePath(workflowId, runId)));
+    const shared = /^[a-f0-9-]{36}$/.test(runId) ? this.backend.read(`shared-${runId}.json`) : undefined;
+    const current = shared ? storedRunSchema.parse(shared) : this.get(agentId);
+    const run = current?.id === runId ? describeLog(current) : historyLogSchema.optional().parse(this.backend.read(this.archivePath(workflowId, runId)));
     if (!run || run.id !== runId || run.workflowId !== workflowId || run.agentId !== agentId) return null;
     return run;
   }
 
+  *currentRuns() {
+    for (const file of this.backend.list()) {
+      if (!/^run-[a-f0-9]{64}\.json$/.test(file)) continue;
+      yield storedRunSchema.parse(this.backend.read(file));
+    }
+  }
+
   restore() {
     const recovered: StoredRun[] = [];
-    for (const file of readdirSync(this.directory)) {
-      if (!/^run-[a-f0-9]{64}\.json$/.test(file)) continue;
-      const stored = storedRunSchema.parse(read(join(this.directory, file)));
+    for (const stored of this.currentRuns()) {
       if (isRunning(stored.status) && stored.status !== "awaiting-input") {
         // The daemon may have sent a prompt or accepted a turn while the plugin was offline.
         stored.status = "paused";
         stored.events.push({
           id: randomUUID(), time: new Date().toISOString(), stepId: stored.stepId,
           turnId: stored.turnId ?? undefined, messageId: stored.messageId ?? undefined,
-          text: "Interrupted by a plugin or daemon restart. Start a new run when ready.",
+          text: stored.pendingDecision ? "Interrupted by a plugin or daemon restart. Retry the saved decision when ready."
+            : "Interrupted by a plugin or daemon restart. Start a new run when ready.",
         });
         this.put(stored);
         recovered.push(stored);
@@ -170,11 +216,11 @@ export class Store {
   }
 
   private runPath(agentId: string) {
-    return join(this.directory, `run-${digest(agentId)}.json`);
+    return `run-${digest(agentId)}.json`;
   }
 
   private archivePath(workflowId: string, runId: string) {
-    return join(this.directory, `history-${digest(workflowId)}-${digest(runId)}.json`);
+    return `history-${digest(workflowId)}-${digest(runId)}.json`;
   }
 }
 
@@ -205,7 +251,7 @@ function describeLog(run: StoredRun) {
   const workflow = {
     ...run.workflow,
     steps: run.workflow.steps.map((step) => {
-      if (step.kind === "agent") return { ...step, input: redact(step.input).slice(0, 20000) };
+      if (step.kind === "agent" || step.kind === "delegate") return { ...step, input: redact(step.input).slice(0, 20000) };
       if (step.kind === "decision") return { ...step, prompt: redact(step.prompt).slice(0, 20000) };
       if (step.kind === "retry" || step.kind === "checkpoint") {
         return { ...step, message: redact(step.message).slice(0, step.kind === "retry" ? 20000 : 4000) };

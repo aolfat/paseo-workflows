@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { defaultRetryMessage, retryLimit, type Step, type Workflow } from "../shared/workflow";
 import { preflight } from "../shared/authoring";
+import { CheckpointPrompt } from "./run-panel";
 
 export function Preview({ workflow, close }: { workflow: Workflow; close: () => void }) {
   const first = workflow.steps.find(({ kind }) => kind === "start")!;
@@ -21,6 +22,25 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
       if (current.kind === "start") {
         history.push("Started workflow.");
         target = current.next;
+        continue;
+      }
+      if (current.kind === "delegate" || current.kind === "await") {
+        history.push(current.kind === "delegate" ? `Start delegate · ${current.title}`
+          : `Collect simulated results · ${current.delegates.map((id) => workflow.steps.find((step) => step.id === id)?.title ?? id).join(", ")}`);
+        target = current.next;
+        continue;
+      }
+      if (current.kind === "foreach" && current.parallel) {
+        history.push(`${current.title} · one simulated child agent per item.`);
+        target = current.next;
+        continue;
+      }
+      if (current.kind === "foreach") {
+        // The preview has no run inputs, so it walks the repeated steps once.
+        const repeated = Boolean(counts[current.id]);
+        counts = { ...counts, [current.id]: repeated ? 0 : 1 };
+        history.push(repeated ? `${current.title} · finished the list.` : `${current.title} · one simulated item.`);
+        target = repeated ? current.next : current.each;
         continue;
       }
       if (current.kind === "retry") {
@@ -88,12 +108,15 @@ export function Preview({ workflow, close }: { workflow: Workflow; close: () => 
         {run.current.outcomes.map((route) => <button className="button" type="button" key={route.id}
           onClick={() => advance(route.target, run.counts, [...run.history, `Decision · ${route.label}`])}>{route.label}</button>)}
       </div>}
-      {run.current?.kind === "checkpoint" && <div className="outcome-buttons">
+      {run.current?.kind === "checkpoint" && (run.current.inputSchema
+        ? <CheckpointPrompt key={run.history.length} prompt={run.current.message} schema={run.current.inputSchema}
+          answer={(choice) => run.current?.kind === "checkpoint" && advance(run.current[choice], run.counts, [...run.history, `Checkpoint ${choice}.`])} />
+        : <div className="outcome-buttons">
         {(["approved", "declined"] as const).map((choice) => <button type="button" className="button" key={choice}
           onClick={() => run.current?.kind === "checkpoint" && advance(run.current[choice], run.counts, [...run.history, `Checkpoint ${choice}.`])}>
           {choice === "approved" ? "Approve" : "Decline"}
         </button>)}
-      </div>}
+      </div>)}
     </div>}
   </>;
 }

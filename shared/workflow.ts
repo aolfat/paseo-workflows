@@ -19,6 +19,7 @@ export const inputSchema = z.object({
 export type InputValue = z.output<typeof inputValue>;
 export type InputValues = z.output<typeof inputValues>;
 const fields = z.array(fieldName).max(12).refine((names) => new Set(names).size === names.length, "Use distinct field names.");
+const outputFields = { outputs: fields.optional(), outputSchema: inputSchema.optional() };
 export const decisionFields = {
   prompt: z.string().max(20000),
   outcomes: z.array(z.object({
@@ -29,7 +30,9 @@ export const workflowLayoutSchema = z.enum(["layered", "compact"]);
 export type WorkflowLayout = z.infer<typeof workflowLayoutSchema>;
 const variants = [
   node.extend({ kind: z.literal("start"), next }),
-  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), outputs: fields.optional() }),
+  node.extend({ kind: z.literal("agent"), next, mode: z.enum(["send", "observe"]), input: z.string().max(20000), ...outputFields }),
+  node.extend({ kind: z.literal("delegate"), next, input: z.string().max(20000), ...outputFields, maxRetries: retries.optional() }),
+  node.extend({ kind: z.literal("await"), next, delegates: z.array(node.shape.id).max(100) }),
   node.extend({
     kind: z.literal("decision"),
     ...decisionFields,
@@ -39,11 +42,16 @@ const variants = [
     kind: z.literal("retry"), next, maxRetries: retries.nullable(),
     corrections: z.boolean(), message: z.string().max(20000), exhausted: next.optional(),
   }),
-  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next }),
+  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional() }),
+  node.extend({
+    kind: z.literal("foreach"), items: z.string().max(120), each: next, next,
+    parallel: z.boolean().optional(), concurrency: z.number().int().min(1).max(20).optional(),
+  }),
   node.extend({ kind: z.literal("end") }),
 ] as const;
 export const stepSchema = z.discriminatedUnion("kind", variants);
 const workflowFields = {
+  visibility: z.enum(["private", "shared"]).optional().describe("Defaults to private. Share the workflow and runs only when requested."),
   id: z.string().max(100),
   title: z.string().max(100),
   defaultRetries: retries,
@@ -60,6 +68,9 @@ export const draftWorkflowSchema = z.object({
     variants[3].extend({ position: position.optional() }),
     variants[4].extend({ position: position.optional() }),
     variants[5].extend({ position: position.optional() }),
+    variants[6].extend({ position: position.optional() }),
+    variants[7].extend({ position: position.optional() }),
+    variants[8].extend({ position: position.optional() }),
   ])).min(2).max(100),
 });
 export const workflowSchema = z.object({
@@ -79,6 +90,9 @@ export const workflowSchema = z.object({
 
 export type Workflow = z.infer<typeof workflowSchema>;
 export type Step = z.infer<typeof stepSchema>;
+export type ResultStep = Extract<Step, { kind: "agent" | "delegate" }>;
+export type CheckpointStep = Extract<Step, { kind: "checkpoint" }>;
+export type ForeachStep = Extract<Step, { kind: "foreach" }>;
 export type StepKind = Step["kind"];
 export type StepPosition = Step["position"];
 
@@ -96,6 +110,8 @@ interface StepType<K extends StepKind> {
 export const stepTypes: { [K in StepKind]: StepType<K> } = {
   start: { label: "Start", symbol: "▶", create: (base) => ({ ...base, kind: "start", next: null }) },
   agent: { label: "Agent", symbol: "✦", create: (base) => ({ ...base, kind: "agent", next: null, mode: "send", input: "" }) },
+  delegate: { label: "Delegate", symbol: "↗", create: (base) => ({ ...base, kind: "delegate", next: null, input: "" }) },
+  await: { label: "Wait for results", symbol: "⇥", create: (base) => ({ ...base, kind: "await", next: null, delegates: [] }) },
   decision: {
     label: "Decision", symbol: "◇",
     create: (base) => ({
@@ -108,11 +124,20 @@ export const stepTypes: { [K in StepKind]: StepType<K> } = {
     create: (base) => ({ ...base, kind: "retry", next: null, maxRetries: null, corrections: false, message: "" }),
   },
   checkpoint: { label: "Checkpoint", symbol: "◇", create: (base) => ({ ...base, kind: "checkpoint", message: "", approved: null, declined: null }) },
+  foreach: { label: "For each", symbol: "≡", create: (base) => ({ ...base, kind: "foreach", items: "", each: null, next: null }) },
   end: { label: "End", symbol: "■", create: (base) => ({ ...base, kind: "end" }) },
 };
 
 export const defaultRetryMessage = "Continue from your last turn. Address the remaining work and show the evidence before stopping.";
-export const editableKinds = ["agent", "decision", "retry", "checkpoint"] as const;
+export const editableKinds = ["agent", "delegate", "await", "decision", "retry", "checkpoint", "foreach"] as const;
+export const defaultConcurrency = 5;
+/** A parallel loop keeps one child agent per item, keyed by its Delegate step and the item's position. */
+export const delegateKey = (stepId: string, index: number) => `${stepId}#${index}`;
+export const delegateStepId = (key: string) => key.split("#")[0];
+export function loopFields(step: ForeachStep) {
+  return step.parallel ? ["item", "index", "total", "results", "completed", "failed"] : ["item", "index", "total"];
+}
+export const maxLoopItems = 100;
 
 export function createWorkflow(id: string, title: string): Workflow {
   return {
@@ -155,6 +180,10 @@ export function routes(step: Step) {
     { id: "approved", label: "Approve", target: step.approved },
     { id: "declined", label: "Decline", target: step.declined },
   ];
+  if (step.kind === "foreach") return [
+    { id: "each", label: "Each item", target: step.each },
+    { id: "next", label: "Done", target: step.next },
+  ];
   if (step.kind === "retry" && step.exhausted) return [
     { id: "next", label: "Retry", target: step.next },
     { id: "exhausted", label: "Retries exhausted", target: step.exhausted },
@@ -168,6 +197,7 @@ export function setRoute(step: Step, route: string, target: string | null): Step
   }
   if (step.kind === "checkpoint" && (route === "approved" || route === "declined")) return { ...step, [route]: target };
   if (step.kind === "retry" && route === "exhausted") return { ...step, exhausted: target };
+  if (step.kind === "foreach" && route === "each") return { ...step, each: target };
   return "next" in step && route === "next" ? { ...step, next: target } : step;
 }
 
@@ -194,13 +224,33 @@ export function loopRoutes(workflow: Workflow) {
   return loops;
 }
 
+/** The steps a For each step repeats: everything its "Each item" route reaches before returning to it. */
+export function loopBody(workflow: Workflow, loop: ForeachStep) {
+  const steps = new Map(workflow.steps.map((step) => [step.id, step]));
+  const body = new Set<string>();
+  const pending = [loop.each];
+  let returns = false;
+  while (pending.length) {
+    const id = pending.pop();
+    if (id === loop.id) returns = true;
+    const step = id && id !== loop.id && !body.has(id) ? steps.get(id) : undefined;
+    if (!step) continue;
+    body.add(step.id);
+    pending.push(...routes(step).map(({ target }) => target));
+  }
+  return { body, returns };
+}
+
 export function removeStep(workflow: Workflow, id: string): Workflow {
   const step = workflow.steps.find((candidate) => candidate.id === id);
   if (!step || step.kind === "start" || step.kind === "end") return workflow;
   return {
     ...workflow,
-    steps: workflow.steps.filter((candidate) => candidate.id !== id).map((candidate) =>
-      routes(candidate).reduce((current, route) => route.target === id ? setRoute(current, route.id, null) : current, candidate)),
+    steps: workflow.steps.filter((candidate) => candidate.id !== id).map((candidate) => {
+      const updated = candidate.kind === "await"
+        ? { ...candidate, delegates: candidate.delegates.filter((delegate) => delegate !== id) } : candidate;
+      return routes(updated).reduce((current, route) => route.target === id ? setRoute(current, route.id, null) : current, updated);
+    }),
   };
 }
 

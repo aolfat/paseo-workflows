@@ -56,9 +56,9 @@ export type DecisionStep = Extract<Step, { kind: "decision" }>;
 export type Judgment = { outcomeId: string; confidence?: number };
 export type Judge = Pick<ReturnType<typeof openai>, "decide" | "corrections">;
 
-export function openai(getKey = apiKey, request = fetch) {
+export function openai(getKey: () => string | Promise<string> = apiKey, request = fetch) {
   async function post(endpoint: "decisions" | "responses", body: object, signal: AbortSignal, timeoutMs: number) {
-    const key = getKey();
+    const key = await getKey();
     const controller = new AbortController();
     const abort = () => controller.abort();
     if (signal.aborted) abort();

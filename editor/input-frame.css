@@ -1,0 +1,11 @@
+:root { color-scheme: light dark; font: 14px system-ui, sans-serif; }
+body { margin: 0; color: var(--foreground); }
+#root { display: grid; gap: 8px; }
+.field { display: grid; gap: 4px; }
+.help { color: var(--foregroundMuted); font-size: 12px; }
+input, select, textarea {
+  box-sizing: border-box; width: 100%; min-width: 0; min-height: 44px; padding: 8px;
+  border: 1px solid var(--border); border-radius: 6px;
+  color: var(--foreground); background: var(--surface2); font: inherit;
+}
+textarea { resize: vertical; }

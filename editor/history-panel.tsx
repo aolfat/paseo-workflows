@@ -5,6 +5,7 @@ import { inputText } from "../shared/inputs";
 import type { InputValues } from "../shared/workflow";
 import { routes } from "../shared/workflow";
 import { Graph } from "./graph";
+import { subagentHistory } from "./subagents";
 
 type Page = z.output<typeof historyPageSchema>;
 type Log = z.output<typeof historyLogSchema>;
@@ -126,6 +127,8 @@ function EventLog({ log }: { log: Log }) {
   return <>
     {event && <div className="history-timeline">
       <div className="section-head"><h3>{stepTitle(event.stepId)}</h3><time dateTime={event.time}>{formatTime(event.time)}</time></div>
+      {event.delegateAgentId && <button className="button small" type="button"
+        onClick={() => send({ type: "run.openDelegate", agentId: event.delegateAgentId })}>Open delegate</button>}
       <div className="history-scrubber">
         <button className="button small" type="button" disabled={index === 0} onClick={() => setIndex(index - 1)}>Previous event</button>
         <input type="range" aria-label="Timeline position" min={0} max={last} value={index} disabled={last === 0}
@@ -136,7 +139,8 @@ function EventLog({ log }: { log: Log }) {
       <div className="history-position" aria-live="polite">{index + 1} of {last + 1} events</div>
     </div>}
     {log.workflow && <section className="history-canvas" aria-label="Recorded workflow graph">
-      <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined} />
+      <Graph workflow={log.workflow} selected={event?.stepId ?? null} selectedRoute={step && route ? `${step.id}/${route.id}` : undefined}
+        subagentRun={subagentHistory(log.events, index, log.status)} />
     </section>}
     <div className="history-inspect">
       <section className="history-event-picker" aria-label="Events">
@@ -206,6 +210,10 @@ function EventDetails({ event, log, stepTitle, selectEvent }: {
       {event.turnId && <><dt>Turn ID</dt><dd><code>{event.turnId}</code></dd></>}
       {event.checkpoint?.response && !event.outputs && <><dt>Your response</dt><dd>{event.checkpoint.response}</dd></>}
     </dl>
+    {event.checkpoint?.receipt && <details>
+      <summary>Checkpoint receipt</summary>
+      <Values values={event.checkpoint.receipt} />
+    </details>}
     {bindings && <><h3>Template values</h3><Values values={bindings} /></>}
     {output?.outputs && <><h3>Step outputs</h3><Values values={output.outputs} /></>}
     {sent && completed && (event === sent || event === completed) && <div>

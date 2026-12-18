@@ -1,19 +1,21 @@
 import { z } from "zod";
-import { checkpointChoice, runOptionsSchema, type StoredRun } from "../shared/run.ts";
-import type { Workflow } from "../shared/workflow.ts";
+import { checkpointReplySchema, runOptionsSchema, type StoredRun } from "../shared/run.ts";
+import { delegateStepId, type Workflow } from "../shared/workflow.ts";
 import type { Turn } from "./evidence.ts";
 import { Runner, type AgentPort } from "./runner.ts";
 
 export const simulationSchema = runOptionsSchema.pick({ stepId: true, objective: true, inputs: true, silent: true }).extend({
   outcomes: z.array(z.string().max(100)).max(200).default([]),
   turns: z.array(z.string().max(20000)).max(200).default([]),
-  checkpoints: z.array(z.object({ choice: checkpointChoice, response: z.string().max(4000).default("") })).max(200).default([]),
+  delegateTurns: z.record(z.string(), z.array(z.string().max(20000)).max(100)).default({}),
+  checkpoints: z.array(checkpointReplySchema.pick({ choice: true, response: true, inputs: true })).max(200).default([]),
 });
 
 export async function simulate(workflow: Workflow, options: z.output<typeof simulationSchema>) {
   let state: StoredRun | undefined;
   let turn: Turn | null = null;
   let sent: { text: string; id: string } | undefined;
+  const childMessages = new Map<string, { text: string; messageId: string }>();
   let decisionIndex = 0;
   let turnIndex = 0;
   let checkpointIndex = 0;
@@ -22,6 +24,7 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
     async snapshot() { return { blocked: false, turnId: null }; },
     async latestTurn() { return turn; },
     async send(text, id) { sent = { text, id }; },
+    async launchDelegate(task) { childMessages.set(task.agentId, task); },
   };
   const runner = new Runner({
     get: () => structuredClone(state ?? null),
@@ -41,12 +44,38 @@ export async function simulate(workflow: Workflow, options: z.output<typeof simu
   });
   const agentId = "preview";
   try {
-    let run = await runner.start(workflow, runOptionsSchema.parse({ ...options, workflowId: workflow.id, agentId }), agent);
+    // Preview never claims a real run, even for a shared definition.
+    let run = await runner.start({ ...workflow, visibility: "private" }, runOptionsSchema.parse({ ...options, workflowId: workflow.id, agentId }), agent);
     while (run.status === "waiting" || run.status === "awaiting-input") {
       if (run.status === "awaiting-input") {
         const answer = options.checkpoints[checkpointIndex++];
         if (!answer || !run.checkpoint) break;
-        run = await runner.answerCheckpoint({ ...answer, agentId, runId: run.id, checkpointId: run.checkpoint.id }, agent);
+        run = await runner.answerCheckpoint({ ...answer, agentId, runId: run.id, checkpointId: run.checkpoint.id }, agent, "simulation");
+        continue;
+      }
+      const step = workflow.steps.find(({ id }) => id === run.stepId);
+      const awaited = step?.kind === "await" ? step.delegates
+        : step?.kind === "foreach" && step.parallel && step.each ? [step.each] : undefined;
+      if (awaited) {
+        const pending = Object.keys(run.delegates).find((key) =>
+          awaited.includes(delegateStepId(key)) && run.delegates[key].status === "running");
+        if (!pending) break;
+        const task = run.delegates[pending];
+        const message = childMessages.get(task.agentId)!;
+        const delegate = workflow.steps.find((candidate) => candidate.id === delegateStepId(pending));
+        const supplied = (options.delegateTurns[pending] ?? options.delegateTurns[delegateStepId(pending)])?.[task.attempt - 1];
+        if (delegate?.kind === "delegate" && delegate.outputSchema && supplied === undefined) break;
+        const names = delegate?.kind === "delegate" ? delegate.outputs ?? [] : [];
+        const outputs = Object.fromEntries(names.map((name) => [name, `Simulated ${name}`]));
+        const text = supplied
+          ?? ["Simulated child turn.", "", "```json", JSON.stringify(outputs), "```"].join("\n");
+        const childTurn: Turn = { id: `preview-${task.agentId}`, items: [
+          { type: "user_message", text: message.text, clientMessageId: message.messageId },
+          { type: "assistant_message", text },
+        ] };
+        await runner.delegateEnded(agentId, task.agentId, childTurn.id, "completed",
+          { ...agent, async latestTurn() { return childTurn; } }, agent);
+        run = runner.get(agentId)!;
         continue;
       }
       const id = `preview-turn-${++turnIndex}`;

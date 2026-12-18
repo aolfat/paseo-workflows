@@ -4,9 +4,10 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
-import { runOptionsSchema } from "../shared/run";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { agentLocation, runOptionsSchema, type RunAgent } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
+import { requestHandoff, listSharedRuns, resumeRun } from "../shared/contracts";
 import { editorHtml } from "./editor.generated";
 
 export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
@@ -19,10 +20,15 @@ const incoming = z.discriminatedUnion("type", [
   getWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.get") }),
   restoreWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.restore") }),
   z.object({ type: z.literal("run.agents") }),
+  z.object({ type: z.literal("run.shared") }),
+  requestHandoff.input.extend({ type: z.literal("run.handoff") }),
+  resumeRun.input.omit({ workflowId: true }).extend({ type: z.literal("run.resume") }),
   z.object({ type: z.literal("run.get"), agentId: z.string().max(128) }),
   z.object({ type: z.literal("run.start"), options: runOptionsSchema }),
   z.object({ type: z.literal("run.stop"), agentId: z.string().max(128), id: z.string().max(128) }),
+  z.object({ type: z.literal("run.openDelegate"), agentId: z.string().uuid() }),
   answerCheckpoint.input.extend({ type: z.literal("run.checkpoint") }),
+  retryWorkflowDecision.input.extend({ type: z.literal("run.retry-decision") }),
   listRunHistory.input.omit({ workflowId: true }).extend({ type: z.literal("history.list") }),
   getRunLog.input.omit({ workflowId: true }).extend({ type: z.literal("history.log") }),
   reviewDecision.input.omit({ workflowId: true }).extend({ type: z.literal("history.review"), requestId: z.string().uuid() }),
@@ -33,7 +39,7 @@ export function useWorkflows(hostId: string) {
   return useQuery({ queryKey: ["workflows", hostId], queryFn: () => list({}), refetchOnMount: "always" });
 }
 
-export function Builder({ host, theme, params, workspaceId, tab }: Pick<PluginScreenProps, "host" | "theme"> & {
+export function Builder({ host, theme, navigation, params, workspaceId, tab }: Pick<PluginScreenProps, "host" | "theme" | "navigation"> & {
   params: z.infer<typeof builderParams>; workspaceId?: string; tab?: PluginTab;
 }) {
   const workflows = useWorkflows(host.id);
@@ -45,13 +51,14 @@ export function Builder({ host, theme, params, workspaceId, tab }: Pick<PluginSc
     </View>;
   }
   return <Editor key={`${params.workflowId ?? "default"}/${params.agentId ?? ""}`} definitions={workflows.data}
-    workflowId={params.workflowId} theme={theme} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
+    workflowId={params.workflowId} theme={theme} navigation={navigation} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
 }
 
-function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, tab }: {
-  definitions: Workflow[];
+function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab }: {
+  definitions: (Workflow & { revision: string })[];
   workflowId?: string; workspaceId?: string; preferredAgent?: string;
   theme: PluginScreenProps["theme"];
+  navigation?: PluginScreenProps["navigation"];
   tab?: PluginTab;
 }) {
   const frame = useRef<HtmlFrameHandle>(null);
@@ -64,8 +71,12 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, t
   const restoreVersion = useRpc(restoreWorkflowVersion);
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
+  const listShared = useRpc(listSharedRuns);
+  const resume = useRpc(resumeRun);
+  const handoff = useRpc(requestHandoff);
   const stop = useRpc(stopRun);
   const answer = useRpc(answerCheckpoint);
+  const retry = useRpc(retryWorkflowDecision);
   const listHistory = useRpc(listRunHistory);
   const readLog = useRpc(getRunLog);
   const review = useRpc(reviewDecision);
@@ -73,9 +84,9 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, t
   const [initial] = useState(() => {
     const existing = workflowId ? definitions.find(({ id }) => id === workflowId) : definitions[0];
     const id = workflowId ?? "evidence-loop";
-    return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), isNew: !existing };
+    return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), existing };
   });
-  const baseline = useRef(initial.isNew ? null : initial.workflow);
+  const baseline = useRef(initial.existing ?? null);
   const writing = useRef(false);
   const deleted = useRef(false);
 
@@ -87,6 +98,10 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, t
       onMessage={async (value) => {
         const { data } = incoming.safeParse(value);
         if (!data) return;
+        if (data.type === "run.openDelegate") {
+          navigation?.openAgent({ agentId: data.agentId });
+          return;
+        }
         if (data.type === "workflow.modified") {
           tab?.setModified?.(data.modified && !deleted.current);
           return;
@@ -190,22 +205,38 @@ function Editor({ definitions, workflowId, theme, workspaceId, preferredAgent, t
         try {
           if (data.type === "run.agents") {
             const result = await client.agents.list({ filter: { workspaceId, statuses: ["idle", "running"] }, page: { limit: 100 } });
-            frame.current?.postMessage({ type: "run.agents", agents: result.entries.map(({ agent }) => ({
+            const agents = result.entries.map(({ agent, project }): RunAgent => ({
               id: agent.id, label: agent.title || agent.id, running: agent.status === "running",
-            })) });
+              location: agentLocation(agent.cwd, project.checkout.currentBranch),
+            }));
+            frame.current?.postMessage({ type: "run.agents", agents });
+            return;
+          }
+          if (data.type === "run.shared" || data.type === "run.resume") {
+            if (baseline.current?.visibility !== "shared") throw new Error("Save a shared workflow first.");
+            const workflowId = baseline.current.id;
+            if (data.type === "run.shared") {
+              frame.current?.postMessage({ type: "run.shared.list", runs: await listShared({ workflowId }) });
+            } else {
+              const { agentId } = data;
+              const result = await resume(resumeRun.input.parse({ ...data, workflowId }));
+              frame.current?.postMessage({ type: "run.result", agentId, run: result, action: true });
+            }
             return;
           }
           if (data.type === "run.start") {
             if (!baseline.current || data.options.workflowId !== baseline.current.id) throw new Error("Save this workflow before running it.");
-            frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run(data.options), action: true });
+            frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run({ ...data.options, revision: baseline.current.revision }), action: true });
             return;
           }
           const result = data.type === "run.get" ? await lookup({ agentId: data.agentId })
+            : data.type === "run.handoff" ? await handoff(requestHandoff.input.parse(data))
             : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
+              : data.type === "run.retry-decision" ? await retry(retryWorkflowDecision.input.parse(data))
               : await stop({ agentId: data.agentId, id: data.id });
           frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
         } catch (failure) {
-          frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" });
+          frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" && data.type !== "run.shared" });
         }
       }}
     />

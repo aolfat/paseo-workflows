@@ -4,11 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { exampleWorkflow } from "../shared/workflow.ts";
-import { runOptionsSchema } from "../shared/run.ts";
+import { agentLocation, agentOptionLabel, runOptionsSchema } from "../shared/run.ts";
 import { deleteWorkflow, restoreWorkflowVersion } from "../shared/contracts.ts";
 import { evidence } from "../server/evidence.ts";
 import { Runner } from "../server/runner.ts";
+import { simulate, simulationSchema } from "../server/simulate.ts";
 import { Store } from "../server/store.ts";
+import { preflight } from "../shared/authoring.ts";
 import { openai, verifyOpenAIFile } from "../server/openai.ts";
 
 const agentId = "sandbox-agent";
@@ -68,6 +70,236 @@ test("judges a completed turn, retries with corrections, and stops on Pass", asy
   assert.deepEqual(result.retries, { retry: 1 });
   assert.match(result.events.map(({ text }) => text).join("\n"), /Fail[\s\S]+Retry 1 of 3[\s\S]+Pass/);
   assert.equal(f.messages.length, 2);
+});
+
+test("retries a failed decision after restart without replaying the completed agent step", async (t) => {
+  const requests = [];
+  const f = fixture(t, { async decide(decision, input) {
+    requests.push({ decision, input });
+    if (requests.length === 1) throw new Error("The judge credential is unavailable.");
+    return { outcomeId: "pass" };
+  } });
+  const started = await f.start();
+  const failed = await f.complete("completed-work", "MEASURED_RESULT: publication already verified.");
+  assert.equal(failed.status, "error");
+  assert.equal(failed.pendingDecision.turnId, "completed-work");
+  assert.match(failed.events.at(-1).text, /credential is unavailable/);
+  f.runner.close();
+  const restored = new Store(f.directory);
+  restored.restore();
+  const runner = new Runner(restored, f.judge);
+  t.after(() => runner.close());
+  const target = { agentId, runId: started.id, stepId: failed.stepId, turnId: failed.pendingDecision.turnId };
+  f.activate("unrelated-turn");
+  await assert.rejects(runner.retryDecision(target, f.agent), /idle agent/);
+  f.activate(null);
+  const retries = await Promise.allSettled([runner.retryDecision(target, f.agent), runner.retryDecision(target, f.agent)]);
+  assert.deepEqual(retries.map(({ status }) => status).sort(), ["fulfilled", "rejected"]);
+  const done = runner.get(agentId);
+  assert.equal(done.id, started.id);
+  assert.equal(done.status, "completed");
+  assert.equal(done.pendingDecision, undefined);
+  assert.equal(f.messages.length, 1);
+  assert.deepEqual(requests, [requests[0], requests[0]]);
+});
+
+test("ignores a canceled judge reply while retrying the same decision", async (t) => {
+  const startedFirst = Promise.withResolvers();
+  const startedRetry = Promise.withResolvers();
+  const first = Promise.withResolvers();
+  const retry = Promise.withResolvers();
+  let calls = 0;
+  const f = fixture(t, { decide() {
+    if (++calls === 1) {
+      startedFirst.resolve();
+      return first.promise;
+    }
+    startedRetry.resolve();
+    return retry.promise;
+  } });
+  const run = await f.start();
+  const original = f.complete("decision-evidence", "MEASURED_RESULT");
+  await startedFirst.promise;
+  f.runner.agentUnavailable(agentId);
+  const resumed = f.runner.retryDecision({ agentId, runId: run.id, stepId: "decision", turnId: "decision-evidence" }, f.agent);
+  await startedRetry.promise;
+  first.resolve({ outcomeId: "fail" });
+  assert.equal((await original).status, "judging");
+  retry.resolve({ outcomeId: "pass" });
+  assert.equal((await resumed).status, "completed");
+  assert.equal(f.messages.length, 1);
+});
+
+const riskOutput = {
+  type: "object",
+  properties: {
+    merge_risk: { type: "string", enum: ["low", "medium", "high"] },
+    evidence: { type: "object", properties: { checks: { type: "integer" } }, required: ["checks"] },
+  },
+  required: ["merge_risk", "evidence"],
+  additionalProperties: false,
+};
+const outputBlock = (value, indent) => ["```json", JSON.stringify(value, null, indent), "```"].join("\n");
+const reportedRisk = { merge_risk: "medium", evidence: { checks: 2 } };
+
+test("retries invalid output with the exact schema before the report decision", async (t) => {
+  let decisions = 0;
+  const f = fixture(t, { async decide(step) {
+    decisions++;
+    assert.equal(step.prompt, 'Verify medium and {"checks":2}.');
+    return { outcomeId: "pass" };
+  } });
+  f.workflow.defaultRetries = 2;
+  const report = f.workflow.steps.find(({ kind }) => kind === "agent");
+  const decision = f.workflow.steps.find(({ kind }) => kind === "decision");
+  decision.prompt = "Verify {{step.agent.merge_risk}} and {{step.agent.evidence}}.";
+  report.outputSchema = { ...riskOutput, properties: { ...riskOutput.properties, merge_risk: { type: "typo" } } };
+  assert.throws(() => f.store.saveDefinition(f.workflow, null), /Invalid output schema for/);
+  await assert.rejects(f.start(), /Invalid output schema for/);
+  report.outputSchema = riskOutput;
+  assert.equal((await f.start()).status, "waiting");
+  const schema = outputBlock(riskOutput, 2);
+  assert(f.messages[0].text.endsWith(schema));
+
+  const missing = await f.complete("missing-risk", "Hold merge. The lease can expire before another worker takes over.");
+  assert.equal(missing.status, "waiting");
+  assert.deepEqual(missing.results, {});
+  assert.match(f.messages[1].text, /Output validation failed: End the reply with a fenced JSON block/);
+  assert(f.messages[1].text.endsWith(schema));
+
+  const invalid = await f.complete("invalid-risk", outputBlock({ ...reportedRisk, merge_risk: "hold" }));
+  assert.equal(invalid.stepId, report.id);
+  assert.deepEqual(invalid.results, {});
+  assert.match(f.messages[2].text, /\/merge_risk must be equal to one of the allowed values/);
+  assert(f.messages[2].text.endsWith(schema));
+  assert.equal(decisions, 0);
+
+  const done = await f.complete("valid-risk", outputBlock(reportedRisk));
+  assert.equal(done.status, "completed");
+  assert.equal(decisions, 1);
+  assert.deepEqual(done.results[report.id], reportedRisk);
+  assert.deepEqual(done.retries, { [report.id]: 2 });
+});
+
+test("exhausts the output retry limit without reaching a decision", async (t) => {
+  const f = fixture(t, { async decide() { assert.fail("The decision must wait for valid output."); } });
+  f.workflow.defaultRetries = 1;
+  f.workflow.steps.find(({ kind }) => kind === "agent").outputSchema = riskOutput;
+  await f.start();
+  await f.complete("missing-first", outputBlock({}));
+  const exhausted = await f.complete("missing-second", outputBlock({}));
+  assert.equal(exhausted.status, "exhausted");
+  assert.equal(f.messages.length, 2);
+  assert.deepEqual(exhausted.results, {});
+});
+
+function delegationFixture(t) {
+  const f = fixture(t);
+  const launches = [];
+  const stops = [];
+  const position = { x: 0, y: 0 };
+  const step = (id, kind, next, data = {}) => ({ id, title: id, kind, position, next, ...data });
+  f.workflow.steps = [
+    step("start", "start", "tests"),
+    step("tests", "delegate", "comments", { input: "Run tests.", outputs: ["result"], maxRetries: 1 }),
+    step("comments", "delegate", "review", { input: "Read comments.", outputs: ["result"] }),
+    step("review", "agent", "collect", { input: "Review the changes.", mode: "send" }),
+    step("collect", "await", "report", { delegates: ["tests", "comments"] }),
+    step("report", "agent", "end", { input: "{{step.tests.result}} and {{step.comments.result}}", mode: "send" }),
+    { id: "end", kind: "end", title: "End", position },
+  ];
+  f.agent.launchDelegate = async (request) => launches.push(request);
+  f.agent.stopDelegate = async (id) => stops.push(id);
+  async function finish(task, result, outcome = "completed") {
+    const id = `${task.agentId}-turn`;
+    const turn = {
+      id, items: [
+        { type: "user_message", text: task.text, clientMessageId: task.messageId },
+        { type: "assistant_message", text: outputBlock({ result }) },
+      ],
+    };
+    await f.runner.delegateEnded(agentId, task.agentId, id, outcome, { async latestTurn() { return turn; } }, f.agent);
+  }
+  return { ...f, launches, stops, finish };
+}
+
+test("a delegated output retry includes its schema and validation error", async (t) => {
+  const f = delegationFixture(t);
+  const tests = f.workflow.steps.find(({ id }) => id === "tests");
+  tests.outputSchema = { type: "object", properties: { result: { type: "boolean" } }, required: ["result"] };
+  const schema = JSON.stringify(tests.outputSchema, null, 2);
+  await f.start();
+  assert(f.launches[0].text.includes(schema));
+  await f.finish(f.launches[0], "passed");
+  await f.finish(f.launches[1], "No comments");
+  await f.complete("review-turn", "Review complete.");
+  assert.match(f.launches[2].text, /previous attempt failed output validation: \/result must be boolean/);
+  assert(f.launches[2].text.includes(schema));
+  await f.finish(f.launches[2], true);
+  assert.match(f.messages[1].text, /true and No comments/);
+  assert.equal((await f.complete("report-turn", "Done")).status, "completed");
+});
+
+test("launches both delegates before review and collects each result once", async (t) => {
+  const f = delegationFixture(t);
+  assert.deepEqual(preflight(f.workflow), []);
+  assert.equal((await f.start()).stepId, "review");
+  assert.equal(f.launches.length, 2);
+  assert.match(f.messages[0].text, /Review the changes/);
+
+  const reading = Promise.withResolvers();
+  const resume = Promise.withResolvers();
+  const latest = f.agent.latestTurn;
+  f.agent.latestTurn = async () => {
+    reading.resolve();
+    await resume.promise;
+    return latest();
+  };
+  const reviewing = f.complete("review-turn", "Review complete.");
+  await reading.promise;
+  await f.finish(f.launches[1], "No comments");
+  assert.equal(f.runner.get(agentId).stepId, "review");
+  resume.resolve();
+  assert.equal((await reviewing).stepId, "collect");
+  assert.equal(f.messages.length, 1);
+
+  await Promise.all([f.finish(f.launches[0], "Tests passed"), f.finish(f.launches[0], "Tests passed")]);
+  assert.equal(f.messages.length, 2);
+  assert.match(f.messages[1].text, /Tests passed and No comments/);
+  const done = await f.complete("report-turn", "Done");
+  assert.equal(done.status, "completed");
+  assert.equal(done.events.filter(({ text }) => text === 'Delegate "tests" completed.').length, 1);
+  assert.equal(done.events.filter(({ text }) => text === 'Delegate "comments" completed.').length, 1);
+});
+
+test("retries only the failed delegate and stops owned children on request", async (t) => {
+  const f = delegationFixture(t);
+  await f.start();
+  await f.finish(f.launches[0], "", "failed");
+  await f.finish(f.launches[1], "No comments");
+  assert.equal((await f.complete("review-turn", "Review complete.")).stepId, "collect");
+  assert.equal(f.launches.length, 3);
+  assert.equal(f.launches[2].title, "tests");
+  assert.equal(f.runner.get(agentId).delegates.tests.attempt, 2);
+  await f.finish(f.launches[0], "Late result");
+  assert.equal(f.messages.length, 1);
+  const stopped = f.runner.stop(agentId, f.runner.get(agentId).id);
+  await f.runner.stopDelegates(stopped, f.agent);
+  assert.deepEqual(f.stops, [f.launches[2].agentId]);
+  await f.finish(f.launches[2], "Tests passed");
+  assert.equal(f.runner.get(agentId).status, "stopped");
+  assert.equal(f.messages.length, 1);
+});
+
+test("validates delegate dependencies and simulates them without real agents", async (t) => {
+  const f = delegationFixture(t);
+  const result = await simulate(f.workflow, simulationSchema.parse({}));
+  assert.equal(result.status, "completed");
+  assert.match(result.events.findLast(({ prompt }) => prompt)?.prompt, /Simulated result and Simulated result/);
+
+  assert(preflight(f.workflow, "comments").some(({ message }) => message.includes('Launch "tests"')));
+  f.workflow.steps.find(({ id }) => id === "review").input = "{{step.tests.result}}";
+  assert(preflight(f.workflow).some(({ message }) => message.includes('Wait for "tests"')));
 });
 
 test("keeps the step and turn log after another run in the same session", async (t) => {
@@ -152,7 +384,7 @@ test("validates OpenAPI input schemas and keeps JSON values through execution an
     type: "object", additionalProperties: false, required: ["pr", "publish", "options"],
     properties: {
       pr: { type: "integer", minimum: 1 },
-      publish: { type: "boolean" },
+      publish: { type: "boolean", default: false },
       options: { $ref: "#/$defs/options" },
       note: { type: "string" },
     },
@@ -173,19 +405,25 @@ test("validates OpenAPI input schemas and keeps JSON values through execution an
   assert.deepEqual(f.store.definition(saved.id).workflow.inputSchema, schema);
   await assert.rejects(f.start(), /must have required property 'pr'/);
   await assert.rejects(f.start({ inputs: { pr: "123", publish: false, options: {} } }), /\/pr must be integer/);
+  await assert.rejects(f.start({ inputs: { pr: 123, publish: null, options: {} } }), /\/publish must be boolean/);
   await assert.rejects(f.start({ inputs: { pr: 0, publish: false, options: { url: "bad" }, extra: true } }),
     /does not allow 'extra'.*\/pr must be >= 1.*\/options\/url must match format/);
   assert.equal(f.runner.get(agentId), null);
   assert.deepEqual(f.messages, []);
 
-  const inputs = { pr: 123, publish: false, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
+  const inputs = { pr: 123, options: { depth: null, paths: ["src"], token: "typed-fixture-token" } };
   const run = await f.start({ inputs });
+  assert.equal(run.inputs.publish, false);
   assert.equal(f.messages[0].text, `Continue the experiment · Work the task\n\nReview 123. Publish false. Options ${JSON.stringify(inputs.options)}. Note .`);
   await f.complete("typed", "MEASURED_RESULT typed-fixture-token");
   const log = new Store(f.directory).historyLog(f.workflow.id, agentId, run.id);
-  assert.deepEqual(log.inputs, { ...inputs, options: { ...inputs.options, token: "[redacted]" } });
+  assert.deepEqual(log.inputs, { ...inputs, publish: false, options: { ...inputs.options, token: "[redacted]" } });
   assert.equal(log.events.find(({ bindings }) => bindings).bindings["input.publish"], "false");
   assert.doesNotMatch(JSON.stringify(log), /typed-fixture-token/);
+  const explicit = await f.start({ inputs: { ...inputs, publish: true } });
+  assert.equal(explicit.inputs.publish, true);
+  assert.match(f.messages.at(-1).text, /Publish true\./);
+  assert.equal((await f.complete("explicit", "MEASURED_RESULT")).status, "completed");
 });
 
 test("observes the already-running turn or the next turn without sending input", async (t) => {
@@ -328,7 +566,9 @@ test("archives checkpoint history with the captured inputs and outputs", async (
   const runner = new Runner(restored, f.judge);
   t.after(() => runner.close());
   const answer = { agentId, runId: started.id, checkpointId: parked.checkpoint.id, choice: "approved", response: "Proceed" };
-  const attempts = await Promise.allSettled([runner.answerCheckpoint(answer, f.agent), runner.answerCheckpoint(answer, f.agent)]);
+  const attempts = await Promise.allSettled([
+    runner.answerCheckpoint(answer, f.agent, "paseo-client"), runner.answerCheckpoint(answer, f.agent, "paseo-client"),
+  ]);
   assert.equal(attempts.filter(({ status }) => status === "fulfilled").length, 1);
   assert.equal(f.messages.length, 2);
   assert.equal(f.messages[1].text, "Continue the experiment · Publish\n\nPublish abc123. User note Proceed.");
@@ -352,6 +592,35 @@ test("archives checkpoint history with the captured inputs and outputs", async (
   assert.equal(finish.messageId, request.messageId);
   assert.match(finish.answer, /MEASURED_RESULT/);
   assert.doesNotMatch(JSON.stringify(log), /private-fixture-value/);
+});
+
+test("validates a typed checkpoint reply before advancing and records its values", async (t) => {
+  const f = fixture(t);
+  f.workflow.steps.push({
+    id: "consent", title: "Schedule", kind: "checkpoint", position: { x: 0, y: 0 }, message: "When?",
+    approved: "agent", declined: "end", inputSchema: {
+      type: "object", required: ["when"], additionalProperties: false,
+      properties: { when: { type: "string", format: "date-time" }, notify: { type: "boolean", default: false } },
+    },
+  });
+  f.workflow.steps.find(({ id }) => id === "agent").input = "Schedule for {{step.consent.when}}. Notify: {{step.consent.notify}}. {{approval.consent}}";
+  const run = await f.start({ stepId: "consent" });
+  assert.equal(run.status, "awaiting-input");
+  assert.deepEqual(run.checkpoint.inputSchema, f.workflow.steps.at(-1).inputSchema);
+  const reply = { agentId, runId: run.id, checkpointId: run.checkpoint.id, choice: "approved", response: "" };
+  await assert.rejects(f.runner.answerCheckpoint({ ...reply, inputs: { when: "2026-12-14T18:00" } }, f.agent, "paseo-client"), /date-time/);
+  assert.equal(f.runner.get(agentId).checkpoint.id, run.checkpoint.id);
+  assert.equal(f.messages.length, 0);
+  const when = "2026-12-14T18:00:00Z";
+  const resumed = await f.runner.answerCheckpoint({ ...reply, inputs: { when } }, f.agent, "paseo-client");
+  assert.equal(resumed.status, "waiting");
+  assert.match(f.messages[0].text, /Schedule for 2026-12-14T18:00:00Z\. Notify: false\./);
+  assert.deepEqual(resumed.events.find(({ checkpoint }) => checkpoint).outputs, { when, notify: false, choice: "approved", response: "" });
+  const receipt = { source: "paseo-client", runId: run.id, stepId: "consent", checkpointId: run.checkpoint.id,
+    choice: "approved", scope: "When?", response: "" };
+  assert.deepEqual(resumed.approvalReceipts.consent, receipt);
+  assert.deepEqual(resumed.events.find(({ checkpoint }) => checkpoint).checkpoint.receipt, receipt);
+  assert(f.messages[0].text.endsWith(JSON.stringify(receipt)));
 });
 
 test("checks the key from the chosen env file and distinguishes file and authentication errors", async (t) => {
@@ -414,4 +683,16 @@ test("sends a choice request to Decisions and validates the returned value", asy
   assert.deepEqual(await judge.decide(step, "A plan.", signal), { outcomeId: "fail", confidence: 0.9 });
   choice = "Unexpected";
   await assert.rejects(judge.decide(step, "A plan.", signal), /did not return a configured workflow outcome/);
+});
+
+test("labels run agents with their folder and branch", () => {
+  assert.equal(agentLocation("/Users/me/code/pr-review-sandbox/", "feat/refunds"), "pr-review-sandbox (feat/refunds)");
+  assert.equal(agentLocation("C:\\code\\notes", null), "notes");
+  assert.equal(agentLocation("/", "main"), undefined);
+  assert.equal(agentOptionLabel({ id: "a", label: "Review run", location: "pr-review-sandbox (feat/refunds)", running: true }),
+    "Review run · pr-review-sandbox (feat/refunds) · running");
+  assert.equal(agentOptionLabel({ id: "a", label: "paseo plugin install git:example/paseo-workflows", running: false }),
+    "paseo plugin install gi…");
+  assert.equal(agentLocation("/code/a-very-long-checkout-folder-name-here", "fix/a-very-long-branch-name-for-the-layout"),
+    "a-very-long-checkout-fo… (fix/a-very-long-branch-…)");
 });

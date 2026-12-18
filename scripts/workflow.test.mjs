@@ -2,9 +2,30 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { arrangeWorkflow, preflight, workflowDiagram } from "../shared/authoring.ts";
 import { simulate, simulationSchema } from "../server/simulate.ts";
+import { compactSubagentPositions, groupSubagents } from "../editor/subagents.ts";
 import {
   createWorkflow, exampleWorkflow, loopRoutes, removeStep, retryLimit, routes, setRoute, stepTypes, workflowSchema,
 } from "../shared/workflow.ts";
+
+test("groups only consecutive launches with no alternate entry and keeps shared columns", () => {
+  const workflow = createWorkflow("parallel", "Parallel");
+  const position = (x, y = 0) => ({ x, y });
+  const delegate = (id, next, x) => ({ kind: "delegate", id, title: id, next, input: "Read.", position: position(x) });
+  workflow.steps = [
+    { kind: "start", id: "start", title: "Start", next: "a", position: position(0) },
+    delegate("c", "end", 855), delegate("b", "c", 570), delegate("a", "b", 285),
+    { kind: "end", id: "end", title: "End", position: position(1140) },
+  ];
+  const groups = groupSubagents(workflow);
+  assert.deepEqual(groups.map(({ members }) => members.map(({ id }) => id)), [["a", "b", "c"]]);
+  assert.equal(groups[0].joinsNext, false);
+  assert.deepEqual(compactSubagentPositions(workflow.steps, groups).get("end"), position(570));
+  workflow.steps.push(delegate("other", "b", 570));
+  const withAlternateEntry = groupSubagents(workflow);
+  assert.deepEqual(withAlternateEntry.map(({ members }) => members.map(({ id }) => id)), [["b", "c"]]);
+  workflow.steps.push({ ...delegate("detour", "end", 855), position: position(855, 240) });
+  assert.deepEqual(compactSubagentPositions(workflow.steps, withAlternateEntry).get("end"), position(1140));
+});
 
 test("starts with one end, Pass reaches End, and Fail retries the current agent", () => {
   const workflow = workflowSchema.parse(exampleWorkflow());

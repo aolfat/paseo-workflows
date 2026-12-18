@@ -23,8 +23,8 @@ export function historyValue(name: string, value: string, redact = scrub) {
   return value && sensitiveField(name) ? "[redacted]" : redact(value).slice(0, 4000);
 }
 
-export function historyValues(values: Record<string, string>, redact = scrub) {
-  return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, historyValue(name, value, redact)]));
+export function historyValues(values: InputValues, redact = scrub): InputValues {
+  return Object.fromEntries(Object.entries(values).map(([name, value]) => [name, historyInputValue(name, value, redact)]));
 }
 
 export function historyInputValue(name: string, value: InputValue, redact = scrub): InputValue {
@@ -53,8 +53,12 @@ export function historyRedactor(fields: InputValues[]) {
   return (text: string) => scrub(longestFirst.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text));
 }
 
+export function userInstructions(turn: Turn, redact = scrub) {
+  return redact(turn.items.flatMap((item) => item.type === "user_message" ? [item.text] : []).join("\n"));
+}
+
 export function initialObjective(turn: Turn, redact = scrub) {
-  return redact(turn.items.flatMap((item) => item.type === "user_message" ? [item.text] : []).join("\n")).slice(0, 12000);
+  return userInstructions(turn, redact).slice(0, 12000);
 }
 
 export function evidence(objective: string, turn: Turn, includeToolOutput: boolean, redact = scrub) {

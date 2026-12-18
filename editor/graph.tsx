@@ -1,24 +1,35 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useState } from "react";
 import {
-  Background, BaseEdge, Controls, Handle, MarkerType, Position, ReactFlow,
+  Background, BaseEdge, Controls, Handle, MarkerType, Panel, Position, ReactFlow,
   getSmoothStepPath, useInternalNode, useNodesStore, useReactFlow, useViewportStore, type Edge, type EdgeProps, type Node, type NodeProps,
   type OnConnect, type OnDelete, type OnEdgesChange, type OnNodesChange,
 } from "@xyflow/react";
-import { loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
+import { defaultConcurrency, delegateStepId, loopRoutes, removeStep, routes, setRoute, stepTypes, type Step, type Workflow } from "../shared/workflow";
+import { compactSubagentPositions, groupSubagents, subagentStatus, type SubagentGroup, type SubagentRun } from "./subagents";
 
-type WorkflowNode = Node<{ step: Step; retryCount: number }, "workflow">;
+type GroupData = { group: SubagentGroup; selected: string | null; select?: (id: string) => void; run?: SubagentRun };
+type WorkflowNode = Node<{ step: Step; retryCount: number; subagents?: GroupData; readyResults?: number }, "workflow">;
 type WorkflowEdge = Edge<{ loop: boolean; lane: number; output: number }, "route">;
 
-const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCount }, selected }: NodeProps<WorkflowNode>) {
+const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCount, subagents, readyResults }, selected }: NodeProps<WorkflowNode>) {
+  if (subagents) return <SubagentCard {...subagents} />;
   const type = stepTypes[step.kind];
   const title = step.title || type.label;
   const outputs = routes(step);
   const summaries: Record<Step["kind"], string> = {
     start: "Workflow entry",
     agent: step.kind === "agent" && step.mode === "observe" ? "Observe the active turn" : "Send instructions",
+    delegate: "Start a child agent",
+    await: step.kind === "await" && step.delegates.length
+      ? readyResults === undefined ? `Required results: ${step.delegates.length}` : `${readyResults} of ${step.delegates.length} results`
+      : "Choose delegates",
     decision: "Luna · judge a turn",
     retry: step.kind === "retry" && step.corrections ? "Generate corrections" : "Send retry instructions",
     checkpoint: "Wait for your decision",
+    foreach: step.kind !== "foreach" || !step.items ? "Choose a list"
+      : readyResults !== undefined ? `${readyResults} ${readyResults === 1 ? "item" : "items"} done`
+        : step.parallel ? `Run up to ${step.concurrency ?? defaultConcurrency} items at once from ${step.items}`
+          : `Repeat for each item in ${step.items}`,
     end: "Workflow complete",
   };
   return (
@@ -38,6 +49,47 @@ const WorkflowNodeCard = memo(function WorkflowNodeCard({ data: { step, retryCou
   );
 });
 
+/** Counts finished items for a parallel loop, or nothing when the run has not started one. */
+function parallelProgress(run: SubagentRun, delegate: string | null) {
+  const items = Object.entries(run.delegates).filter(([key]) => key.includes("#") && delegateStepId(key) === delegate);
+  return items.length ? items.filter(([, task]) => task.status === "completed").length : undefined;
+}
+
+function SubagentCard({ group, selected, select, run }: GroupData) {
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
+  const states = group.members.map(({ id }) => run ? subagentStatus(run, id) : undefined);
+  const summary = run ? ["Done", "Running", "Retrying", "Failed", "Interrupted", "Pending"].flatMap((state) => {
+    const count = states.filter((value) => value === state).length;
+    return count ? [`${count} ${state.toLowerCase()}`] : [];
+  }).join(" · ") : "Launch in parallel";
+  return <div className={`step-card subagent-card delegate${group.members.some(({ id }) => id === selected) ? " selected" : ""}`}>
+    <Handle type="target" id="in" position={Position.Left} isConnectableStart={false} title="Input to Subagents" />
+    <button type="button" className="subagent-toggle nodrag nopan" aria-expanded={expanded} aria-controls={listId}
+      onClick={(event) => { event.stopPropagation(); setExpanded((value) => !value); }}>
+      <span className="step-icon" aria-hidden>⇉</span>
+      <span className="subagent-heading"><span className="step-title">Subagents</span><span className="subagent-count">{group.members.length}</span></span>
+      <span className="subagent-chevron" aria-hidden>{expanded ? "⌃" : "⌄"}</span>
+      <span className="step-detail">{summary}</span>
+    </button>
+    <ul id={listId} hidden={!expanded} className={`subagent-list${group.joinsNext ? " joined" : ""}`} aria-label="Subagents">
+      {group.members.map((step, i) => <li key={step.id}>
+        {select ? <button type="button" className={`subagent-row nodrag nopan${selected === step.id ? " selected" : ""}`}
+          onClick={(event) => { event.stopPropagation(); select(step.id); }}>
+          <SubagentLabel title={step.title || stepTypes.delegate.label} status={states[i]} />
+        </button> : <div className={`subagent-row${selected === step.id ? " selected" : ""}`}>
+          <SubagentLabel title={step.title || stepTypes.delegate.label} status={states[i]} />
+        </div>}
+      </li>)}
+    </ul>
+    <Handle type="source" id="next" position={Position.Right} isConnectableEnd={false} title="Output from Subagents" />
+  </div>;
+}
+
+function SubagentLabel({ title, status }: { title: string; status?: string }) {
+  return <><span>{title}</span>{status && <span className={`subagent-status ${status.toLowerCase()}`}>{status}</span>}</>;
+}
+
 function RouteEdge(props: EdgeProps<WorkflowEdge>) {
   const { id, source, target, sourceX, sourceY, targetX, targetY, data, markerEnd, label, selected, style } = props;
   const gap = targetX - sourceX;
@@ -46,8 +98,8 @@ function RouteEdge(props: EdgeProps<WorkflowEdge>) {
     const from = nodeLookup.get(source);
     const to = nodeLookup.get(target);
     if (!data?.loop && from && to && Math.abs(from.position.x - to.position.x) < 1) {
-      const fromTop = from.position.y;
-      const toTop = to.position.y;
+      const fromTop = from.internals.positionAbsolute.y;
+      const toTop = to.internals.positionAbsolute.y;
       const fromBottom = fromTop + (from.measured.height ?? 0);
       const toBottom = toTop + (to.measured.height ?? 0);
       if (toTop - fromBottom > 34) return fromBottom + 22;
@@ -134,66 +186,112 @@ function FocusCompactHistoryStep({ id }: { id: string }) {
   return null;
 }
 
-export function Graph({ workflow, selected, selectedRoute, select, edit, connect }: {
+export function Graph({ workflow, selected, selectedRoute, select, edit, connect, subagentRun }: {
   workflow: Workflow;
   selected: string | null;
   selectedRoute?: string;
   select?: (id: string | null) => void;
   edit?: (update: (workflow: Workflow) => Workflow) => void;
   connect?: (id: string, route: string, target: string | null) => void;
+  subagentRun?: SubagentRun;
 }) {
   const [selectedEdge, setSelectedEdge] = useState<string | null>(null);
+  const [showLaunchSteps, setShowLaunchSteps] = useState(false);
   const { steps, defaultRetries } = workflow;
-  const nodes = useMemo<WorkflowNode[]>(() => steps.map((step) => ({
-    id: step.id,
-    position: step.position,
-    type: "workflow",
-    data: { step, retryCount: step.kind === "retry" ? step.maxRetries ?? defaultRetries : 0 },
-    selected: step.id === selected,
-    deletable: step.kind !== "start" && step.kind !== "end",
-    ariaLabel: `${stepTypes[step.kind].label} ${step.title}`,
-  })), [steps, defaultRetries, selected]);
+  const groups = useMemo(() => groupSubagents(workflow), [workflow]);
+  const projection = useMemo(() => {
+    const visibleGroups = showLaunchSteps ? [] : groups;
+    return {
+      byMember: new Map(visibleGroups.flatMap((group) => group.members.map(({ id }) => [id, group] as const))),
+      positions: compactSubagentPositions(steps, visibleGroups),
+    };
+  }, [groups, showLaunchSteps, steps]);
+  const nodes = useMemo<WorkflowNode[]>(() => steps.flatMap((step) => {
+    const group = projection.byMember.get(step.id);
+    if (group && group.first.id !== step.id) return [];
+    const position = projection.positions.get(step.id) ?? step.position;
+    return [{
+      id: step.id, position: group ? { ...position, y: position.y + 55.5 } : position,
+      origin: group ? [0, 0.5] : [0, 0], type: "workflow",
+      data: { step, retryCount: step.kind === "retry" ? step.maxRetries ?? defaultRetries : 0,
+        readyResults: step.kind === "await" && subagentRun
+          ? step.delegates.filter((id) => subagentStatus(subagentRun, id) === "Done").length
+          : step.kind === "foreach" && step.parallel && subagentRun ? parallelProgress(subagentRun, step.each) : undefined,
+        subagents: group ? { group, selected, select, run: subagentRun } : undefined },
+      selected: !group && step.id === selected,
+      selectable: !group, draggable: group ? false : undefined,
+      deletable: !group && step.kind !== "start" && step.kind !== "end",
+      ariaLabel: group ? `Subagents, ${group.members.length} parallel launches` : `${stepTypes[step.kind].label} ${step.title}`,
+    }];
+  }), [steps, defaultRetries, projection, selected, select, subagentRun]);
   const edges = useMemo<WorkflowEdge[]>(() => {
     const loops = loopRoutes(workflow);
     const byId = new Map(workflow.steps.map((step) => [step.id, step]));
     const laneEnds: number[] = [];
     const loopSpans: { left: number; right: number }[][] = [];
-    const ordered = [...workflow.steps].sort((a, b) => a.position.x - b.position.x);
-    return ordered.flatMap((step) => routes(step).flatMap((route, index) => {
+    const { byMember, positions } = projection;
+    const x = (step: Step) => positions.get(byMember.get(step.id)?.first.id ?? step.id)?.x ?? step.position.x;
+    const ordered = [...workflow.steps].sort((a, b) => x(a) - x(b));
+    const controlEdges = ordered.flatMap((step) => routes(step).flatMap((route, index): WorkflowEdge[] => {
       const target = route.target && byId.get(route.target);
       if (!target) return [];
       const id = `${step.id}/${route.id}`;
       const loop = loops.has(id);
+      const group = byMember.get(step.id);
+      const targetGroup = byMember.get(target.id);
+      if (group && group === targetGroup && !loop) return [];
       const kind = step.kind === "retry" ? "retry" : route.id;
       const color = edgeColors[kind] ?? edgeColors.next;
-      const label = loop ? [route.label, "Loop"].filter(Boolean).join(" · ") : route.label;
+      const partial = group && !group.joinsNext && target.kind === "await"
+        ? group.members.filter(({ id }) => target.delegates.includes(id)).length : 0;
+      const label = loop ? [route.label, "Loop"].filter(Boolean).join(" · ") : partial ? resultCount(partial) : route.label;
       let lane = index;
       if (loop) {
-        const left = Math.min(step.position.x, target.position.x);
-        const right = Math.max(step.position.x, target.position.x);
+        const left = Math.min(x(step), x(target));
+        const right = Math.max(x(step), x(target));
         lane = loopSpans.findIndex((spans) => spans.every((span) => right < span.left || left > span.right));
         if (lane < 0) lane = loopSpans.length;
         (loopSpans[lane] ??= []).push({ left, right });
-      } else if (target.position.x > step.position.x) {
-        lane = laneEnds.findIndex((end) => end <= step.position.x);
+      } else if (x(target) > x(step)) {
+        lane = laneEnds.findIndex((end) => end <= x(step));
         if (lane < 0) lane = laneEnds.length;
-        laneEnds[lane] = target.position.x;
+        laneEnds[lane] = x(target);
       }
       return [{
-        id, source: step.id, sourceHandle: route.id, target: target.id, targetHandle: "in", type: "route",
+        id, source: group?.first.id ?? step.id, sourceHandle: route.id, target: targetGroup?.first.id ?? target.id,
+        targetHandle: "in", type: "route",
         label, data: { loop, lane, output: index }, selected: id === (selectedRoute ?? selectedEdge),
         ariaLabel: `${route.label || "Connection"}${loop ? " loop" : ""}. ${step.title || step.id} to ${target.title || target.id}`,
         markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color },
         style: { stroke: color, strokeDasharray: loop ? "6 5" : undefined },
       }];
     }));
-  }, [workflow, selectedEdge, selectedRoute]);
+    if (showLaunchSteps) return controlEdges;
+    const resultEdges = groups.flatMap((group) => ordered.flatMap((step): WorkflowEdge[] => {
+      if (step.kind !== "await" || step.id === group.last.next) return [];
+      const count = group.members.filter(({ id }) => step.delegates.includes(id)).length;
+      if (!count) return [];
+      const color = "#9ab5ed";
+      return [{ id: `results/${group.first.id}/${step.id}`, source: group.first.id, sourceHandle: "next",
+        target: step.id, targetHandle: "in", type: "route", label: resultCount(count),
+        ariaLabel: `${step.title || stepTypes.await.label} requires ${resultCount(count)} from Subagents`,
+        selectable: false, deletable: false, focusable: false,
+        data: { loop: false, lane: 0, output: 1 }, style: { stroke: color, strokeDasharray: "4 4" },
+        markerEnd: { type: MarkerType.ArrowClosed, width: 14, height: 14, color },
+      }];
+    }));
+    return [...controlEdges, ...resultEdges];
+  }, [workflow, projection, groups, showLaunchSteps, selectedEdge, selectedRoute]);
 
   const nodesChanged = useCallback<OnNodesChange<WorkflowNode>>((changes) => {
     const positions = new Map<string, Step["position"]>();
     let selection: string | null | undefined;
     for (const change of changes) {
-      if (change.type === "position" && change.position && !change.dragging) positions.set(change.id, change.position);
+      if (change.type === "position" && change.position && !change.dragging && !projection.byMember.has(change.id)) {
+        const original = steps.find(({ id }) => id === change.id)?.position;
+        const displayed = projection.positions.get(change.id);
+        if (original && displayed) positions.set(change.id, { ...change.position, x: change.position.x + original.x - displayed.x });
+      }
       if (change.type === "select") {
         if (change.selected) selection = change.id;
         else if (change.id === selected) selection ??= null;
@@ -204,7 +302,7 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
       const position = positions.get(step.id);
       return position ? { ...step, position } : step;
     }) }));
-  }, [edit, select, selected]);
+  }, [edit, select, selected, steps, projection]);
   const edgesChanged = useCallback<OnEdgesChange<WorkflowEdge>>((changes) => {
     for (const change of changes) {
       if (change.type !== "select") continue;
@@ -220,7 +318,7 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
     edit?.((current) => {
       const next = nodes.reduce((result, { id }) => removeStep(result, id), current);
       return { ...next, steps: next.steps.map((step) => edges.reduce((result, edge) => {
-        if (edge.source !== result.id || !edge.sourceHandle) return result;
+        if (!edge.sourceHandle || edge.id !== `${result.id}/${edge.sourceHandle}`) return result;
         const route = routes(result).find(({ id }) => id === edge.sourceHandle);
         return route?.target === edge.target ? setRoute(result, edge.sourceHandle, null) : result;
       }, step)) };
@@ -229,10 +327,12 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
     select?.(null);
   }, [edit, select]);
   const wire = useCallback<OnConnect>(({ source, sourceHandle, target }) => {
-    if (sourceHandle) connect?.(source, sourceHandle, target);
-  }, [connect]);
+    if (sourceHandle) connect?.(projection.byMember.get(source)?.last.id ?? source, sourceHandle, target);
+  }, [connect, projection]);
+  const focusId = selected && (projection.byMember.get(selected)?.first.id ?? selected);
 
   return <ReactFlow
+    key={showLaunchSteps ? "launch" : "grouped"}
     defaultNodes={nodes}
     edges={edges}
     nodeTypes={nodeTypes}
@@ -261,7 +361,15 @@ export function Graph({ workflow, selected, selectedRoute, select, edit, connect
   >
     <Background gap={22} size={1} color="#303844" />
     <SyncNodes nodes={nodes} />
-    {!edit && selected && <FocusCompactHistoryStep id={selected} />}
+    {!edit && focusId && <FocusCompactHistoryStep id={focusId} />}
+    {groups.length > 0 && edit && <Panel position="top-right">
+      <button type="button" className="button small launch-steps-toggle" aria-pressed={showLaunchSteps}
+        onClick={() => { setSelectedEdge(null); setShowLaunchSteps((value) => !value); }}>Show launch steps</button>
+    </Panel>}
     <Controls position="bottom-left" showInteractive={false} fitViewOptions={fitOptions} />
   </ReactFlow>;
+}
+
+function resultCount(count: number) {
+  return `${count} ${count === 1 ? "result" : "results"}`;
 }
