@@ -14,7 +14,26 @@ interface Binding {
   lost?: Error;
 }
 
+function sharedSnapshot(value: unknown) {
+  const run = storedRunSchema.parse(value);
+  const shared = run.shared;
+  // Older snapshots did not record silent starts. Never substitute a send prompt for a missing assignment.
+  if (shared && !shared.recovery && !shared.prompt && !shared.evidence && !run.messageId && !run.checkpoint
+      && (run.status === "waiting" || run.status === "paused") && shared.cursor === run.stepId
+      && run.workflow.steps.some((step) => step.id === run.stepId && (step.kind === "agent" || step.kind === "decision"))) {
+    shared.recovery = { source: "legacy", observed: true, stepId: run.stepId,
+      at: run.events.at(-1)?.time ?? "", task: "" };
+  }
+  return run;
+}
+
 function resumable(run: StoredRun) {
+  const step = run.workflow.steps.find(({ id }) => id === run.shared?.cursor);
+  if (step?.kind === "await" && step.delegates.some((id) => {
+    const task = run.delegates[id];
+    const child = run.workflow.steps.find((entry) => entry.id === id);
+    return task?.status === "failed" && child?.kind === "delegate" && task.attempt > (child.maxRetries ?? 0);
+  })) return false;
   return !!run.shared?.cursor && (isRunning(run.status) || run.status === "paused" || run.status === "error");
 }
 
@@ -51,10 +70,19 @@ export class WorkspaceStore {
   }
 
   definitions(seed: () => Workflow[]) {
-    const local = this.local.definitions(seed);
+    const local = this.local.listedDefinitions(seed);
     const ids = new Set(local.map(({ id }) => id));
-    const shared = this.remote?.definitions(() => []) ?? [];
-    return [...local, ...shared.filter(({ id }) => !ids.has(id))];
+    return [...local, ...(this.remote?.listedDefinitions(() => []) ?? []).filter(({ id }) => !ids.has(id))];
+  }
+
+  async forStart(id: string, revision: string) {
+    if (this.redis?.available && !this.local.definitions(() => []).some((entry) => entry.id === id)) {
+      await this.redis.refresh("definitions.json");
+    }
+    // The revision includes the definition's visibility and version, even for colliding IDs.
+    const current = this.catalog(id).definition(id);
+    if (current.revision !== revision) throw new Error("This workflow changed. Reopen it before starting.");
+    return current.workflow;
   }
 
   catalog(id: string, creating?: Workflow) {
@@ -158,9 +186,10 @@ export class WorkspaceStore {
     if (!this.redis?.available) throw new Error("Redis is unavailable.");
     const raw = await this.redis.snapshot(id);
     if (!raw) throw new Error("Shared run not found.");
-    const run = storedRunSchema.parse(JSON.parse(raw));
+    const run = sharedSnapshot(JSON.parse(raw));
     if (run.id !== id || run.workflowId !== workflowId || run.workflow.visibility !== "shared"
         || !resumable(run) || run.shared?.revision !== revision) {
+      await this.redis.refresh(`shared-${id}.json`);
       throw new Error("This run changed. Refresh shared runs.");
     }
     return { run, raw };
@@ -168,13 +197,15 @@ export class WorkspaceStore {
 
   async listShared(workflowId: string): Promise<SharedRunInfo[]> {
     if (!this.redis?.available) throw new Error("Redis is unavailable.");
+    await this.redis.retryRefreshes();
     const runs = this.redis.list().filter((name) => name.startsWith("shared-"))
-      .map((name) => storedRunSchema.parse(this.redis!.read(name)))
+      .map((name) => sharedSnapshot(this.redis!.read(name)))
       .filter((run) => run.workflowId === workflowId && resumable(run));
     return Promise.all(runs.map(async (run) => ({
       runId: run.id, revision: run.shared!.revision, agentId: run.agentId, agentTitle: run.agentTitle,
       step: run.workflow.steps.find((step) => step.id === run.shared!.cursor)?.title || run.stepId,
       status: run.status, updatedAt: run.events.at(-1)?.time ?? "",
+      recovery: run.shared!.recovery,
       available: !await this.redis!.leased(run.id), interrupted: needsRecovery(run),
     })));
   }

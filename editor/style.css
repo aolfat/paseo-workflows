@@ -191,6 +191,7 @@ select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .judge-indicator, .route-dot.pass { background: #83dbb4; }
 .route-dot.fail { background: #efaf78; }
 .route { display: grid; gap: 5px; padding: 7px 9px 9px; border: 1px solid #394553; border-radius: 8px; background: #202833; }
+.route .help { overflow-wrap: anywhere; white-space: pre-wrap; max-height: 12em; overflow: auto; }
 .route-title { display: flex; gap: 6px; align-items: center; }
 .route-title input { flex: 1; border-color: transparent; padding: 3px 4px; background: transparent; font-weight: 650; }
 .route-title input:hover { border-color: #3a4655; }

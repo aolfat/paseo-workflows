@@ -132,8 +132,8 @@ async function host(t, prefix, agentId, leaseMs = 30000, judge = {}) {
       await runner.turnEnded(agentId, id, "completed", agent);
       return runner.get(agentId);
     },
-    resume(run, confirmRetry = false) {
-      return runner.resume({ agentId, runId: run.id, workflowId: run.workflowId, revision: run.shared.revision, confirmRetry }, agent);
+    resume(run, confirmRetry = false, options = {}) {
+      return runner.resume({ agentId, runId: run.id, workflowId: run.workflowId, revision: run.shared.revision, confirmRetry, ...options }, agent);
     },
     approve(run) {
       return runner.answerCheckpoint({ agentId, runId: run.id, checkpointId: run.checkpoint.id,
@@ -141,6 +141,181 @@ async function host(t, prefix, agentId, leaseMs = 30000, judge = {}) {
     },
   };
 }
+
+test("a stale private selection cannot start a shared workflow with the same ID", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const local = a.store.saveDefinition(workflow("private"), null);
+  const [selection] = a.store.definitions(() => []);
+  assert.deepEqual(await a.store.forStart(local.id, selection.revision), local);
+  b.store.saveDefinition(workflow(), null);
+  await b.backend.flush();
+  a.store.local.deleteDefinition(local);
+  await assert.rejects(a.store.forStart(local.id, selection.revision), /changed/);
+  const [shared] = a.store.definitions(() => []);
+  assert.equal((await a.store.forStart(local.id, shared.revision)).visibility, "shared");
+  const remote = b.store.catalog(shared.id).definition(shared.id).workflow;
+  b.store.saveDefinition({ ...remote, title: "Updated" }, remote);
+  await b.backend.flush();
+  await assert.rejects(a.store.forStart(shared.id, shared.revision), /changed/);
+});
+
+test("a failed notification refresh is retried when listing runs", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const run = await a.start(workflow());
+  const name = `shared-${run.id}.json`;
+  await until(() => b.backend.read(name)?.shared.revision === run.shared.revision);
+  const get = b.backend.client.get.bind(b.backend.client);
+  let failed = false;
+  b.backend.client.get = async (key) => {
+    const raw = await get(key);
+    if (!failed && JSON.parse(raw).status === "awaiting-input") {
+      failed = true;
+      throw new Error("Transient read failure");
+    }
+    return raw;
+  };
+  const waiting = await a.complete();
+  await until(() => failed);
+  const [entry] = await b.store.listShared(run.workflowId);
+  assert.equal(entry.revision, waiting.shared.revision);
+  assert.equal((await b.resume(waiting)).checkpoint.id, waiting.checkpoint.id);
+});
+
+test("the saved evidence drives corrections on a fresh agent after handoff", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  let correction;
+  const b = await host(t, prefix, "b", 30000, {
+    async decide() { return { outcomeId: "fail" }; },
+    async corrections(_message, review, evidence) {
+      correction = { review, evidence };
+      return "Run the missing measurements.";
+    },
+  });
+  const run = await a.start({ ...exampleWorkflow(), visibility: "shared" });
+  await a.runner.handoff({ agentId: "a", runId: run.id, requested: true });
+  await b.resume(await a.complete("Only one sample."));
+  assert.match(correction.evidence, /Only one sample/);
+  assert.match(correction.review, /Selected outcome: Fail/);
+  assert.match(b.messages[0].text, /Run the missing measurements/);
+});
+
+test("an exhausted delegate cannot be offered or claimed as a retry", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  a.agent.launchDelegate = async () => {};
+  const run = await a.start(arrangeWorkflow({ ...workflow(), steps: [
+    { kind: "start", id: "start", title: "Start", next: "child" },
+    { kind: "delegate", id: "child", title: "Child", input: "Research", next: "collect" },
+    { kind: "await", id: "collect", title: "Collect", delegates: ["child"], next: "end" },
+    { kind: "end", id: "end", title: "End" },
+  ] }));
+  await a.runner.delegateEnded("a", run.delegates.child.agentId, null, "canceled", {}, a.agent);
+  const paused = a.runner.get("a");
+  assert.equal(paused.status, "paused");
+  assert.deepEqual(await a.store.listShared(run.workflowId), []);
+  await assert.rejects(b.resume(paused, true), /changed/);
+});
+
+async function observe(a, turn) {
+  a.agent.snapshot = async () => ({ turnId: turn?.id ?? null, blocked: false, workspace: "/original" });
+  a.agent.latestTurn = async () => turn;
+  const w = workflow();
+  return a.runner.start(w, runOptionsSchema.parse({ workflowId: w.id, agentId: "a", silent: true }), a.agent);
+}
+
+test("an abrupt crash keeps the initial observed task and never silently dispatches the configured prompt", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a", 150);
+  const b = await host(t, prefix, "b");
+  const run = await observe(a, { id: "current", items: [
+    { type: "user_message", text: "Check latency. password=secret123" },
+  ] });
+  a.store.close();
+  a.runner.close();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const [entry] = await b.store.listShared(run.workflowId);
+  assert.equal(entry.recovery.source, "start");
+  assert.equal(entry.recovery.task, "Check latency. password=[redacted]");
+  assert.equal(entry.recovery.workspace, "/original");
+  await assert.rejects(b.resume(run, true), /instructions/);
+  const resumed = await b.resume(run, true, { observe: true });
+  assert.equal(resumed.status, "waiting");
+  assert.equal(resumed.nextStep, "check");
+  assert.equal(b.messages.length, 0);
+});
+
+test("a legacy snapshot with no prompt requires explicit instructions", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  await observe(a, null);
+  a.runner.agentUnavailable("a");
+  await a.store.drain();
+  const run = a.runner.get("a");
+  const before = await a.backend.snapshot(run.id);
+  delete run.shared.recovery;
+  run.shared.revision = randomUUID();
+  await a.backend.commit(run.id, before, JSON.stringify(run), randomUUID(), false, true);
+  assert.equal((await a.store.listShared(run.workflowId))[0].recovery.source, "legacy");
+  await assert.rejects(b.resume(run, true), /instructions/);
+  await b.resume(run, true, { observe: true });
+  assert.deepEqual(b.messages, []);
+});
+
+test("a requested pause saves a single agent note and releases only when the turn ends", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const turn = { id: "current", items: [{ type: "user_message", text: "Count ships." }] };
+  const run = await observe(a, turn);
+  let id;
+  a.agent.steer = async (text) => {
+    id = text.match(/pauseId ([a-f0-9-]{36})/)[1];
+    assert.equal(JSON.parse(await a.backend.snapshot(run.id)).shared.pauseId, id);
+  };
+  await a.runner.handoff({ agentId: "a", runId: run.id, requested: true, pause: true }, a.agent);
+  await assert.rejects(a.runner.checkpoint("a", randomUUID(), "wrong"), /no longer active/);
+  await a.runner.checkpoint("a", id, "Counted two. token=hidden");
+  const saved = JSON.parse(await a.backend.snapshot(run.id));
+  assert.equal(saved.shared.recovery.progress, "Counted two. token=[redacted]");
+  assert.equal(await a.backend.leased(run.id), true);
+  await assert.rejects(b.resume(saved, true, { instructions: "Continue" }), /lease/);
+  turn.items.push({ type: "assistant_message", text: "Handoff complete." });
+  await a.runner.turnEnded("a", turn.id, "completed", a.agent);
+  await a.store.drain();
+  const paused = a.runner.get("a");
+  assert.equal(paused.status, "paused");
+  assert.equal(paused.shared.recovery.source, "agent");
+  assert.equal(await a.backend.leased(run.id), false);
+  await b.resume(paused, true, { instructions: "Count the remaining ships." });
+  assert.match(b.messages[0].text, /Counted two/);
+  assert.match(b.messages[0].text, /Count the remaining ships/);
+  assert.doesNotMatch(b.messages[0].text, /Find facts|hidden/);
+  await assert.rejects(a.runner.checkpoint("a", id, "late"), /no longer active/);
+  assert.equal((await b.complete()).status, "awaiting-input");
+});
+
+test("an idle observer records the next matching turn and captures partial work on cancellation", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  await observe(a, null);
+  const turn = { id: "attached", items: [{ type: "user_message", text: "Inspect the report." }] };
+  a.agent.latestTurn = async () => turn;
+  await a.runner.turnStarted("a", turn.id, a.agent);
+  assert.equal(a.runner.get("a").shared.recovery.task, "Inspect the report.");
+  turn.items.push({ type: "assistant_message", text: "Checked section one." });
+  await a.runner.turnEnded("a", turn.id, "canceled", a.agent);
+  await a.store.drain();
+  const [item] = await a.store.listShared("report");
+  assert.equal(item.recovery.progress, "Checked section one.");
+  assert.equal(item.recovery.source, "partial");
+});
 
 test("private files, versions, results and history never enter Redis even on an empty prefix", async (t) => {
   const prefix = isolatedPrefix(t);

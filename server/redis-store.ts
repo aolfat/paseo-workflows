@@ -39,6 +39,7 @@ export class RedisBackend implements StoreBackend {
   private readonly log: Log;
   private pending: Promise<void> = Promise.resolve();
   private opened = false;
+  private readonly stale = new Set<string>();
   private lastWrite: Promise<void> = Promise.resolve();
 
   constructor(options: RedisBackendOptions) {
@@ -141,11 +142,24 @@ export class RedisBackend implements StoreBackend {
     }
     if (change.origin === this.origin || hostLocal(change.name)) return;
     // Queued behind this host's own writes, so the cache ends with whatever Redis holds last.
-    this.enqueue(async () => {
-      const raw = await this.client.get(this.keyFor(change.name));
-      if (raw === null) this.cache.delete(change.name);
-      else this.cache.set(change.name, raw);
-    }, `Could not refresh ${change.name} from Redis.`);
+    void this.refresh(change.name).catch((error) => this.log(`Could not refresh ${change.name} from Redis.`, error));
+  }
+
+  refresh(name: string) {
+    const read = this.pending.then(async () => {
+      this.stale.add(name);
+      const raw = await this.client.get(this.keyFor(name));
+      if (raw === null) this.cache.delete(name);
+      else this.cache.set(name, raw);
+      this.stale.delete(name);
+    });
+    this.pending = read.catch(() => {});
+    return read;
+  }
+
+  async retryRefreshes() {
+    await this.pending;
+    for (const name of [...this.stale]) await this.refresh(name);
   }
 
   private async reload() {
@@ -165,6 +179,7 @@ export class RedisBackend implements StoreBackend {
     values.forEach((raw, index) => {
       if (typeof raw === "string") loaded.set(names[index], raw);
     });
+    this.stale.clear();
     this.cache.clear();
     loaded.forEach((raw, name) => this.cache.set(name, raw));
   }

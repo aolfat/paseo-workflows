@@ -55,7 +55,7 @@ export function Builder({ host, theme, navigation, params, workspaceId, tab }: P
 }
 
 function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab }: {
-  definitions: Workflow[];
+  definitions: (Workflow & { revision: string })[];
   workflowId?: string; workspaceId?: string; preferredAgent?: string;
   theme: PluginScreenProps["theme"];
   navigation?: PluginScreenProps["navigation"];
@@ -84,9 +84,9 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   const [initial] = useState(() => {
     const existing = workflowId ? definitions.find(({ id }) => id === workflowId) : definitions[0];
     const id = workflowId ?? "evidence-loop";
-    return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), isNew: !existing };
+    return { workflow: existing ?? createWorkflow(id, "Untitled workflow"), existing };
   });
-  const baseline = useRef(initial.isNew ? null : initial.workflow);
+  const baseline = useRef(initial.existing ?? null);
   const writing = useRef(false);
   const deleted = useRef(false);
 
@@ -218,15 +218,15 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             if (data.type === "run.shared") {
               frame.current?.postMessage({ type: "run.shared.list", runs: await listShared({ workflowId }) });
             } else {
-              const { agentId, runId, revision, confirmRetry } = data;
-              const result = await resume({ workflowId, agentId, runId, revision, confirmRetry });
+              const { agentId } = data;
+              const result = await resume(resumeRun.input.parse({ ...data, workflowId }));
               frame.current?.postMessage({ type: "run.result", agentId, run: result, action: true });
             }
             return;
           }
           if (data.type === "run.start") {
             if (!baseline.current || data.options.workflowId !== baseline.current.id) throw new Error("Save this workflow before running it.");
-            frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run(data.options), action: true });
+            frame.current?.postMessage({ type: "run.result", agentId: data.options.agentId, run: await run({ ...data.options, revision: baseline.current.revision }), action: true });
             return;
           }
           const result = data.type === "run.get" ? await lookup({ agentId: data.agentId })

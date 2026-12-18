@@ -76,7 +76,7 @@ export const runEventSchema = z.object({
   checkpoint: z.object({ choice: checkpointChoice, response: z.string(), receipt: approvalReceiptSchema.optional() }).optional(),
 });
 export const runSummarySchema = z.object({
-  handoff: z.enum(["available", "requested", "released"]).optional(),
+  handoff: z.enum(["available", "requested", "released", "pausing"]).optional(),
   id: z.string(),
   workflowId: z.string(),
   title: z.string(),
@@ -90,15 +90,22 @@ export const runSummarySchema = z.object({
   delegates: z.record(z.string(), delegateSchema.omit({ messageId: true, outputs: true, validationError: true })).default({}),
 });
 
+const recoverySchema = z.object({
+  at: z.string(), source: z.enum(["start", "partial", "agent", "legacy"]),
+  stepId: z.string(), observed: z.boolean(), task: z.string().max(12000),
+  workspace: z.string().optional(), progress: z.string().max(8000).optional(),
+});
 export const sharedRunInfoSchema = z.object({
   runId: z.string().uuid(), revision: z.string().uuid(), agentId: z.string(),
   agentTitle: z.string().optional(), step: z.string(), status: runStatusSchema,
+  recovery: recoverySchema.optional(),
   updatedAt: z.string(), available: z.boolean(), interrupted: z.boolean(),
 });
 export type SharedRunInfo = z.output<typeof sharedRunInfoSchema>;
-export const handoffInput = runTargetSchema.extend({ requested: z.boolean() });
+export const handoffInput = runTargetSchema.extend({ requested: z.boolean(), pause: z.boolean().optional() });
 export const resumeInput = z.object({
   workflowId: runOptionsSchema.shape.workflowId, agentId: runOptionsSchema.shape.agentId,
+  instructions: z.string().trim().min(1).max(12000).optional(), observe: z.boolean().optional(),
   runId: z.string().uuid(), revision: z.string().uuid(), confirmRetry: z.boolean().default(false),
 });
 
@@ -123,6 +130,9 @@ export const storedRunSchema = runSummarySchema.extend({
     revision: z.string().uuid(), execution: z.string().uuid(), cursor: z.string().nullable(),
     evidence: z.string().optional(), review: z.string().optional(),
     prompt: z.string().optional(),
+    recovery: recoverySchema.optional(), pauseId: z.string().uuid().optional(),
+    workspace: z.string().optional(), continuing: z.boolean().optional(),
+    silent: z.boolean().optional(), lastAnswer: z.string().optional(),
   }).optional(),
   loopIterations: z.number().int().nonnegative().default(0),
 });

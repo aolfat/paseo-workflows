@@ -10,13 +10,14 @@ export const verifyCredentials = defineRpc({
   input: z.object({ envFile: z.string().trim().min(1).max(4096) }),
   output: z.object({ daemonOverride: z.boolean() }),
 });
+const listedWorkflow = workflowSchema.safeExtend({ revision: workflowRevision });
 export const listWorkflows = defineRpc({
-  name: "workflows.list", input: z.object({}), output: z.array(workflowSchema),
+  name: "workflows.list", input: z.object({}), output: z.array(listedWorkflow),
 });
 export const saveWorkflow = defineRpc({
   name: "workflows.save",
   input: z.object({ workflow: workflowSchema, previous: workflowSchema.nullable() }),
-  output: workflowSchema,
+  output: listedWorkflow,
 });
 export const deleteWorkflow = defineRpc({
   name: "workflows.delete",
@@ -33,10 +34,10 @@ export const getWorkflowVersion = defineRpc({
 export const restoreWorkflowVersion = defineRpc({
   name: "versions.restore",
   input: getWorkflowVersion.input.extend({ revision: workflowRevision, confirmed: z.literal(true) }),
-  output: workflowSchema,
+  output: listedWorkflow,
 });
 export const startWorkflow = defineRpc({
-  name: "runs.start", input: runOptionsSchema, output: runSummarySchema,
+  name: "runs.start", input: runOptionsSchema.extend({ revision: workflowRevision }), output: runSummarySchema,
 });
 export const getRun = defineRpc({
   name: "runs.get", input: agentInput, output: runSummarySchema.nullable(),

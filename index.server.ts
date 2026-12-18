@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
-import { canRetryDecision, pendingRunAction, pendingRunsInput, runOptionsSchema, runSummarySchema, type RunOptions } from "./shared/run";
+import { canRetryDecision, pendingRunAction, pendingRunsInput, runSummarySchema } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
 import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
@@ -45,7 +45,7 @@ function agentPort(paseo: Paseo, agentId: string): AgentPort {
       return {
         turnId: snapshot.activeTurn?.turnId ?? null,
         blocked: Boolean(snapshot.pendingPermissions?.length || queue.items.length || queue.held),
-        title: snapshot.title ?? undefined,
+        title: snapshot.title ?? undefined, workspace: agent.cwd ?? undefined,
       };
     },
     async latestTurn() {
@@ -56,6 +56,9 @@ function agentPort(paseo: Paseo, agentId: string): AgentPort {
     },
     send(text, messageId) {
       return agent.send(text, { messageId, activeTurnBehavior: "queue" });
+    },
+    steer(text) {
+      return agent.send(text, { activeTurnBehavior: "steer" });
     },
     async launchDelegate({ agentId: childId, messageId, title, text, signal }) {
       const source = (await agent.refresh())?.agent;
@@ -99,16 +102,20 @@ export default function contribute(server: PluginServerContext) {
   const runner = new Runner(store, judge);
   let seeded: Promise<unknown> | undefined;
 
-  async function definitions() {
+  async function ensureSeeded() {
     await ready;
     seeded ??= legacy.read().then((previous) =>
-      store.definitions(() => previous.status === "ready" ? previous.values.workflows : [exampleWorkflow()]));
+      store.local.definitions(() => previous.status === "ready" ? previous.values.workflows : [exampleWorkflow()]));
     try {
       await seeded;
     } catch (error) {
       seeded = undefined;
       throw error;
     }
+  }
+
+  async function definitions() {
+    await ensureSeeded();
     return store.definitions(() => [exampleWorkflow()]);
   }
 
@@ -137,9 +144,9 @@ export default function contribute(server: PluginServerContext) {
     return { runs: runs.slice(0, 25), total: runs.length };
   }
 
-  async function start(options: RunOptions, paseo: Paseo) {
-    const definition = (await definitions()).find(({ id }) => id === options.workflowId);
-    if (!definition) throw new Error("Save the workflow before running it.");
+  async function start(options: z.output<typeof startWorkflow.input>, paseo: Paseo) {
+    await ensureSeeded();
+    const definition = await store.forStart(options.workflowId, options.revision);
     // A run needs the judge only when it can reach a Decision before its next checkpoint.
     const entry = options.stepId ?? definition.steps.find(({ kind }) => kind === "start")?.id ?? null;
     if (reachesDecision(definition, entry)) await loadCredentials();
@@ -149,30 +156,32 @@ export default function contribute(server: PluginServerContext) {
   server.handle(verifyCredentials, ({ envFile }) => verifyOpenAIFile(envFile));
   server.handle(listWorkflows, definitions);
   server.handle(saveWorkflow, async ({ workflow, previous }) => {
-    await definitions();
+    await ensureSeeded();
     const saved = store.saveDefinition(workflow, previous);
+    const { revision } = store.catalog(saved.id).definition(saved.id);
     if (saved.visibility === "shared") await backend?.flush();
-    return saved;
+    return { ...saved, revision };
   });
   server.handle(deleteWorkflow, async ({ previous }) => {
-    await definitions();
+    await ensureSeeded();
     const removed = store.catalog(previous.id).deleteDefinition(previous);
     if (previous.visibility === "shared") await backend?.flush();
     return removed;
   });
   server.handle(listWorkflowVersions, async ({ workflowId }) => {
-    await definitions();
+    await ensureSeeded();
     return store.catalog(workflowId).workflowVersions(workflowId);
   });
   server.handle(getWorkflowVersion, async ({ workflowId, version }) => {
-    await definitions();
+    await ensureSeeded();
     return store.catalog(workflowId).workflowVersion(workflowId, version);
   });
   server.handle(restoreWorkflowVersion, async ({ workflowId, version, revision }) => {
-    await definitions();
+    await ensureSeeded();
     const restored = store.catalog(workflowId).restoreDefinition(workflowId, version, revision);
+    const { revision: savedRevision } = store.catalog(restored.id).definition(restored.id);
     if (restored.visibility === "shared") await backend?.flush();
-    return restored;
+    return { ...restored, revision: savedRevision };
   });
   server.handle(getRun, ({ agentId }) => {
     const run = runner.get(agentId);
@@ -193,7 +202,8 @@ export default function contribute(server: PluginServerContext) {
     const result = await judge.decide({ ...decision, prompt }, evidence, signal);
     return { text: decision.outcomes.find(({ id }) => id === result.outcomeId)!.label, confidence: result.confidence };
   });
-  server.handle(requestHandoff, async (input) => summarize(await runner.handoff(input)));
+  server.handle(requestHandoff, async (input, { paseo }) =>
+    summarize(await runner.handoff(input, agentPort(paseo, input.agentId))));
   server.handle(listSharedRuns, async ({ workflowId }) => {
     await ready;
     return store.listShared(workflowId);
@@ -230,8 +240,8 @@ export default function contribute(server: PluginServerContext) {
     name: "workflows_list", description: "List the workflow definitions and their entry steps on this Paseo host.",
     input: z.object({}),
     async execute() {
-      return { structuredContent: (await definitions()).map(({ id, title, steps, visibility }) => ({
-        id, title, visibility: visibility ?? "private", steps: steps.map(({ id, title, kind }) => ({ id, title, kind })),
+      return { structuredContent: (await definitions()).map(({ id, title, steps, visibility, revision }) => ({
+        id, title, revision, visibility: visibility ?? "private", steps: steps.map(({ id, title, kind }) => ({ id, title, kind })),
       })) };
     },
   });
@@ -245,7 +255,7 @@ export default function contribute(server: PluginServerContext) {
     description: "Read a saved workflow's full graph, instructions, coordinates, preflight diagnostics and current revision.",
     input: z.object({ workflowId }),
     async execute({ workflowId }) {
-      await definitions();
+      await ensureSeeded();
       return { structuredContent: describe(workflowId) };
     },
   });
@@ -254,7 +264,7 @@ export default function contribute(server: PluginServerContext) {
     description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}. To repeat steps for every item in a list, add a foreach step: set items to a list reference such as input.services or step.id.name, route each to the first repeated step, route the last repeated step back to the foreach step, and reference the current item as {{step.id.item}}. Set parallel to true to give each item its own child agent: route each to one delegate step that routes back to the foreach step, set concurrency from 1 to 20, and read {{step.id.results}} afterwards.",
     input: z.object({ workflow: draftWorkflowSchema, layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, layout }) {
-      await definitions();
+      await ensureSeeded();
       const saved = store.saveDefinition(arrangeWorkflow(workflow, !layout, layout), null);
       if (saved.visibility === "shared") await backend?.flush();
       const result = describe(saved.id);
@@ -269,7 +279,7 @@ export default function contribute(server: PluginServerContext) {
     description: "Update a saved workflow in place. Read workflows_get first, preserve the workflow and step IDs, and pass the revision you read.",
     input: z.object({ workflow: draftWorkflowSchema, revision: z.string().regex(/^[a-f0-9]{64}$/), layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, revision, layout }) {
-      await definitions();
+      await ensureSeeded();
       const catalog = store.catalog(workflow.id);
       const current = catalog.definition(workflow.id).workflow;
       catalog.updateDefinition(arrangeWorkflow({ ...workflow, visibility: current.visibility }, !layout, layout), revision);
@@ -282,7 +292,7 @@ export default function contribute(server: PluginServerContext) {
     description: "List a saved workflow's versions and current revision, or read one version's full definition by number.",
     input: getWorkflowVersion.input.partial({ version: true }),
     async execute({ workflowId, version }) {
-      await definitions();
+      await ensureSeeded();
       const catalog = store.catalog(workflowId);
       return { structuredContent: version === undefined ? catalog.workflowVersions(workflowId) : catalog.workflowVersion(workflowId, version) };
     },
@@ -292,7 +302,7 @@ export default function contribute(server: PluginServerContext) {
     description: "Save a past workflow version as a new current version. Read workflows_versions first. Set confirmed to true only after the user explicitly approves restoring the specified workflow and version.",
     input: restoreWorkflowVersion.input,
     async execute({ workflowId, version, revision }) {
-      await definitions();
+      await ensureSeeded();
       const restored = store.catalog(workflowId).restoreDefinition(workflowId, version, revision);
       if (restored.visibility === "shared") await backend?.flush();
       return { structuredContent: describe(workflowId) };
@@ -305,7 +315,7 @@ export default function contribute(server: PluginServerContext) {
       layout: workflowLayoutSchema.optional() }),
     async execute(input) {
       if (Boolean(input.workflow) === Boolean(input.workflowId)) throw new Error("Supply a draft or a saved workflow ID.");
-      await definitions();
+      await ensureSeeded();
       const saved = input.workflow ? undefined : store.catalog(input.workflowId!).definition(input.workflowId!).workflow;
       const workflow = !input.layout && saved ? saved : arrangeWorkflow(input.workflow ?? saved!, !input.layout, input.layout);
       const diagnostics = preflight(workflow, input.simulation?.stepId);
@@ -325,11 +335,20 @@ export default function contribute(server: PluginServerContext) {
   });
   const observe = defineAgentTool({
     name: "workflows_observe",
-    description: "At the user's request, attach a saved workflow to this agent's current turn. When the turn ends, OpenAI Luna will judge it and Paseo may send bounded follow-ups. Includes turn messages and tool status.",
-    input: runOptionsSchema.pick({ workflowId: true, stepId: true, objective: true, inputs: true }),
+    description: "At the user's request, attach a saved workflow to this agent's current turn. When the turn ends, OpenAI Luna will judge it and Paseo may send bounded follow-ups. Use the revision from workflows_list or workflows_get. Shared workflows save relevant turn context in Redis.",
+    input: startWorkflow.input.pick({ workflowId: true, revision: true, stepId: true, objective: true, inputs: true }),
     async execute(input, { paseo, agent }) {
       const run = await start({ ...input, agentId: agent.id, silent: true, includeToolOutput: false }, paseo);
       return { text: `Workflow "${run.title}" is ${run.status}.`, structuredContent: run };
+    },
+  });
+  const checkpoint = defineAgentTool({
+    name: "workflows_checkpoint",
+    description: "Only when Workflows requests a pause, record progress, artifacts, external actions and remaining work for the next agent. Omit secrets.",
+    input: z.object({ pauseId: z.string().uuid(), progress: z.string().trim().min(1).max(8000) }),
+    async execute({ pauseId, progress }, { agent }) {
+      await runner.checkpoint(agent.id, pauseId, progress);
+      return { text: "Checkpoint saved. End this turn now without further actions." };
     },
   });
   const status = defineAgentTool({
@@ -354,9 +373,9 @@ export default function contribute(server: PluginServerContext) {
   const remove = [
     server.addHook("agent.open.before", async ({ request }) =>
       request.purpose === "interactive" && !request.background
-        ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, status, pendingRuns] } : undefined),
-    server.addHook("agent.turn.before", async ({ agent, turnId }) => {
-      runner.turnStarted(agent.id, turnId);
+        ? { ...request, tools: [...request.tools, list, get, create, update, versions, restore, preview, observe, checkpoint, status, pendingRuns] } : undefined),
+    server.addHook("agent.turn.before", async ({ agent, turnId }, { paseo }) => {
+      await runner.turnStarted(agent.id, turnId, agentPort(paseo, agent.id));
       await syncAgent(agent.id);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {

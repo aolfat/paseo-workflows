@@ -42,6 +42,6 @@ test("disconnected Redis leaves private definitions usable and never falls back 
   const local = store.saveDefinition(exampleWorkflow(), null);
   assert.equal(store.catalog(local.id).definition(local.id).workflow.title, local.title);
   assert.throws(() => store.saveDefinition({ ...local, id: "team", visibility: "shared" }, null), /Connect Redis/);
-  assert.deepEqual(store.definitions(() => []), [local]);
+  assert.deepEqual(store.definitions(() => []), [{ ...local, revision: store.local.definition(local.id).revision }]);
   assert.deepEqual(backend.list(), []);
 });

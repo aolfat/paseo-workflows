@@ -55,6 +55,39 @@ test("keeps new workflows private by default and resumes a shared checkpoint on 
   await confirm.check();
   assert.equal(await resume.isEnabled(), true);
   await confirm.uncheck();
+  await page.setViewportSize({ width: 960, height: 760 });
+  await page.emulateMedia({ colorScheme: "dark" });
+  await page.evaluate((item) => {
+    document.querySelector("#builder").contentWindow.postMessage({ type: "run.shared.list", runs: [item] }, "*");
+  }, { ...entry, status: "paused", interrupted: true, recovery: {
+    at: entry.updatedAt, stepId: "review", source: "agent", observed: true,
+    task: "Review release notes", progress: "Checked the first release.",
+  } });
+  await frame.getByText("Checked the first release.").waitFor();
+  const instructions = frame.getByLabel("Instructions for the new agent");
+  assert.equal(await instructions.inputValue(), "Review release notes");
+  await confirm.check();
+  await instructions.fill("");
+  assert.equal(await frame.getByRole("button", { name: "Resume with instructions" }).isDisabled(), true);
+  const observe = frame.getByLabel("Wait for my next message");
+  await observe.check();
+  assert.equal(await frame.getByRole("button", { name: "Resume silently" }).isEnabled(), true);
+  await observe.uncheck();
+  await instructions.fill("Finish release two.");
+  await frame.getByRole("button", { name: "Resume with instructions" }).click();
+  await page.waitForFunction(() => messages.some((event) => event.type === "run.resume"));
+  assert.equal(await page.evaluate(() => messages.find((event) => event.type === "run.resume").instructions), "Finish release two.");
+  await page.evaluate((item) => {
+    window.messages.length = 0;
+    document.querySelector("#builder").contentWindow.postMessage({ type: "run.result", agentId: "new", action: true,
+      run: { id: item.runId, agentId: "new", title: "Review release notes", workflowId: "handoff", stepId: "review",
+        retries: {}, events: [], status: "waiting", handoff: "available" } }, "*");
+  }, entry);
+  await frame.getByRole("button", { name: "Pause and hand off" }).click();
+  await page.waitForFunction(() => messages.some((event) => event.type === "run.handoff" && event.pause));
+  await page.evaluate(() => {
+    document.querySelector("#builder").contentWindow.postMessage({ type: "run.result", agentId: "new", action: true, run: null }, "*");
+  });
   await page.evaluate((item) => {
     document.querySelector("#builder").contentWindow.postMessage({ type: "run.shared.list", runs: [item] }, "*");
   }, entry);

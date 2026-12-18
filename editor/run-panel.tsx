@@ -19,6 +19,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   const [objective, setObjective] = useState("");
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
   const shared = workflow.visibility === "shared" && saved;
+  const [draft, setDraft] = useState<{ revision: string; instructions: string; observe: boolean }>();
   const [confirmed, setConfirmed] = useState("");
   const [runs, setRuns] = useState<SharedRunInfo[]>([]);
   const [result, setResult] = useState<RunSummary | null>(null);
@@ -92,6 +93,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
       <select aria-label="Agent" value={agentId} disabled={working} onChange={(event) => {
         setAgentId(event.target.value);
         setConfirmed("");
+        setDraft(undefined);
         setResult(null);
         setError("");
       }}>
@@ -99,36 +101,60 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
         {agents?.map((agent) => <option key={agent.id} value={agent.id}>{agentOptionLabel(agent)}</option>)}
       </select>
       {shared && <>
-        <p className="help">Shared runs include inputs, outputs and history. Files stay on the original machine.</p>
+        <p className="help">Shared runs include inputs, results, workspace paths and messages from the observed turn. Files stay on the original machine.</p>
         {runs.length > 0 && <div className="section-head"><h3>Shared runs</h3></div>}
         {runs.map((item) => {
           const current = active?.id === item.runId && running;
+          const recovery = item.recovery;
+          const { revision } = item;
+          const options = draft?.revision === revision ? draft : { revision, instructions: recovery?.task ?? "", observe: false };
           return <div key={item.runId} className="route">
             <strong>{item.step}</strong>
             <p className="help">{item.agentTitle || item.agentId} · {new Date(item.updatedAt).toLocaleString()}</p>
             <p className="help">{!item.available ? "In progress" : item.interrupted ? "Interrupted · Check for partial work before retrying." : item.status === "awaiting-input" ? "Waiting for a decision" : "Ready for handoff"}</p>
+            {item.available && recovery && <>
+              <strong>{recovery.source === "legacy" ? "No saved checkpoint" : "Recovery checkpoint"}</strong>
+              <p className="help">{{ start: "Step start", partial: "Partial turn", agent: "Agent handoff", legacy: "Last event" }[recovery.source]}{recovery.at && ` · ${new Date(recovery.at).toLocaleString()}`}</p>
+              {recovery.workspace && <p className="help">Previous workspace · {recovery.workspace}</p>}
+              {recovery.progress && <details open><summary>Progress</summary><p className="help">{recovery.progress}</p></details>}
+              {recovery.observed ? <>
+                <label className="switch"><input type="checkbox" disabled={working} checked={options.observe}
+                  onChange={(event) => setDraft({ ...options, observe: event.target.checked })} /> Wait for my next message</label>
+                {!options.observe && <label className="field">Instructions for the new agent
+                  <textarea maxLength={12000} rows={4} value={options.instructions} disabled={working}
+                    onChange={(event) => setDraft({ ...options, instructions: event.target.value })} /></label>}
+              </> : <details><summary>Assignment</summary><p className="help">{recovery.task}</p></details>}
+            </>}
             {item.available && !current && item.interrupted && <label className="switch">
               <input type="checkbox" checked={confirmed === item.revision} disabled={working}
                 onChange={(event) => setConfirmed(event.target.checked ? item.revision : "")} />
-              I checked for partial work. Retry unfinished tasks.
+              I checked for partial work and any external actions.
             </label>}
             {item.available && !current && <button type="button" className="button small"
-              disabled={!chosen || chosen.running || working || running || (item.interrupted && confirmed !== item.revision)}
+              disabled={!chosen || chosen.running || working || running || (item.interrupted && confirmed !== revision)
+                || (recovery?.observed && !options.observe && !options.instructions.trim())}
               onClick={() => {
                 setConfirmed("");
                 setWorking(true);
                 setError("");
-                send({ type: "run.resume", runId: item.runId, revision: item.revision, agentId, confirmRetry: confirmed === item.revision });
-              }}>Resume on this agent</button>}
+                send({ type: "run.resume", runId: item.runId, revision, agentId, confirmRetry: confirmed === revision,
+                  ...(!recovery?.observed ? {} : options.observe ? { observe: true } : { instructions: options.instructions }) });
+              }}>{recovery?.observed ? options.observe ? "Resume silently" : "Resume with instructions" : "Resume on this agent"}</button>}
           </div>;
         })}
       </>}
       {shared && active?.workflowId === workflow.id && active.status === "waiting" && active.handoff &&
+        (active.handoff === "pausing" ? <p role="status">Waiting for the agent to finish its handoff. If it stops responding, cancel its turn in Paseo.</p> : <>
+        <button type="button" className="button small" disabled={working} onClick={() => {
+          setWorking(true);
+          setError("");
+          send({ type: "run.handoff", agentId, runId: active.id, requested: true, pause: true });
+        }}>Pause and hand off</button>
         <label className="switch"><input type="checkbox" checked={active.handoff === "requested"} disabled={working} onChange={(event) => {
           setWorking(true);
           setError("");
           send({ type: "run.handoff", agentId, runId: active.id, requested: event.target.checked });
-        }} /> Hand off after this step</label>}
+        }} /> Hand off after this step</label></>)}
       <label className="field">Start at<select value={stepId} onChange={(event) => setStepId(event.target.value)}>
         {workflow.steps.map((step) => <option key={step.id} value={step.id}>{step.title || stepTypes[step.kind].label}</option>)}
       </select></label>

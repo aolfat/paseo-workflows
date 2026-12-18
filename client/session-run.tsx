@@ -22,10 +22,9 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
   const running = status === "running";
   const available = running || status === "idle";
   const workflows = useWorkflows(host.id);
-  const [workflowId, setWorkflowId] = useState<string>();
+  const [workflow, setWorkflow] = useState<NonNullable<typeof workflows.data>[number]>();
   const [showPending, setShowPending] = useState(false);
   const [inputDraft, setInputDraft] = useState<Record<string, string>>({});
-  const workflow = workflows.data?.find(({ id }) => id === workflowId);
   const lookup = useRpc(getRun);
   const start = useRpc(startWorkflow);
   const stop = useRpc(stopRun);
@@ -39,7 +38,7 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
     refetchInterval: ({ state }) => state.data && isRunning(state.data.status) ? 1500 : false,
   });
   const action = useMutation({
-    mutationFn: (request: Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> | { runId: string }
+    mutationFn: (request: (Pick<RunOptions, "workflowId" | "stepId" | "silent" | "inputs"> & { revision: string }) | { runId: string }
       | { runId: string; turnId: string; stepId: string }
       | ({ runId: string; checkpointId: string } & CheckpointAnswer)) => "checkpointId" in request
         ? answer({ agentId, ...request })
@@ -99,14 +98,14 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
         </Text>
         <Pressable accessibilityRole="button" disabled={action.isPending} onPress={() => {
           action.reset();
-          setWorkflowId(undefined);
+          setWorkflow(undefined);
           setInputDraft({});
         }} style={{ minHeight: 44, justifyContent: "center" }}>
           <Text style={{ color: colors.accent }}>Change workflow</Text>
         </Pressable>
       </View>}
       {workflow?.visibility === "shared" && <Text style={{ color: colors.foregroundMuted }}>
-        Hosts using this Redis prefix can see the inputs and results and resume this run.
+        Hosts using this Redis prefix can see inputs, results, workspace paths and messages from the observed turn, and resume this run.
       </Text>}
       {workflow?.inputSchema ? fields.length > 0 && <InputFrame key={workflow.id} schema={workflow.inputSchema} colors={colors} draft={inputDraft}
         onChange={(name, value) => setInputDraft((previous) => ({ ...previous, [name]: value }))} /> : fields.map((field) => {
@@ -128,8 +127,8 @@ function SessionRun({ host, agentId, theme }: PluginComposerPillPopoverProps) {
         return <Pressable key={entry.id} accessibilityRole="button"
           accessibilityLabel={step ? `Start at ${title} · ${label}` : `Choose ${title}`}
           accessibilityState={{ disabled: blocked }} disabled={blocked} onPress={() => {
-            if (workflow && step) action.mutate({ workflowId: workflow.id, stepId: step.id, silent: running && !waitsForTurn, inputs });
-            else setWorkflowId(entry.id);
+            if (workflow && step) action.mutate({ workflowId: workflow.id, revision: workflow.revision, stepId: step.id, silent: running && !waitsForTurn, inputs });
+            else if ("revision" in entry) setWorkflow(entry);
           }}
           style={({ pressed }) => ({
             flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12,

@@ -51,6 +51,13 @@ export class Store {
     return this.catalog(seed).workflows;
   }
 
+  listedDefinitions(seed: () => Workflow[]) {
+    const catalog = this.catalog(seed);
+    return catalog.workflows.map((workflow) => ({
+      ...workflow, revision: this.versionedDefinition(workflow.id, catalog).revision,
+    }));
+  }
+
   private catalog(seed: () => Workflow[]): Catalog {
     const stored = this.backend.read(catalogName);
     const catalog: Catalog = stored !== undefined && !Array.isArray(stored)
@@ -75,8 +82,7 @@ export class Store {
     return { workflow, revision, version: versions.at(-1)!.version };
   }
 
-  private versionedDefinition(id: string) {
-    const catalog = this.catalog(() => []);
+  private versionedDefinition(id: string, catalog = this.catalog(() => [])) {
     const workflow = catalog.workflows.find((entry) => entry.id === id);
     if (!workflow) throw new Error("No saved workflow has that ID.");
     const versions = versionsFor(catalog, id, workflow);

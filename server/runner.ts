@@ -13,7 +13,8 @@ import type { Store } from "./store.ts";
 import type { z } from "zod";
 
 export interface AgentPort {
-  snapshot(): Promise<{ turnId: string | null; blocked: boolean; title?: string }>;
+  snapshot(): Promise<{ turnId: string | null; blocked: boolean; title?: string; workspace?: string }>;
+  steer?(text: string): Promise<void>;
   latestTurn(): Promise<Turn | null>;
   send(text: string, messageId: string): Promise<void>;
   launchDelegate?(request: { agentId: string; messageId: string; title: string; text: string; signal: AbortSignal }): Promise<void>;
@@ -51,10 +52,54 @@ export class Runner {
     return run;
   }
 
-  async handoff({ agentId, runId, requested }: z.output<typeof handoffInput>) {
+  async checkpoint(agentId: string, pauseId: string, progress: string) {
     const run = this.get(agentId);
-    if (!run?.shared || run.id !== runId || run.status !== "waiting" || !run.handoff) {
+    if (run?.status !== "waiting" || run.handoff !== "pausing" || run.shared?.pauseId !== pauseId || !run.shared.recovery) {
+      throw new Error("This pause request is no longer active.");
+    }
+    run.shared.recovery = { ...run.shared.recovery, at: new Date().toISOString(), source: "agent",
+      progress: redactForRun(run)(progress).slice(0, 8000) };
+    run.shared.pauseId = undefined;
+    this.save(run, "Agent saved a recovery checkpoint. Waiting for the turn to finish.");
+    await this.store.sync!(run);
+  }
+
+  async handoff({ agentId, runId, requested, pause }: z.output<typeof handoffInput>, agent?: AgentPort) {
+    const run = this.get(agentId);
+    if (!run?.shared || run.id !== runId || run.status !== "waiting" || !run.handoff || run.handoff === "pausing") {
       throw new Error("This step is no longer available for handoff.");
+    }
+    if (pause) {
+      if (!agent?.steer || !run.shared.recovery) throw new Error("This agent cannot prepare a checkpoint.");
+      const turn = await agent.latestTurn();
+      const { turnId } = await agent.snapshot();
+      if (!turnId || turn?.id !== turnId || (run.turnId && run.turnId !== turnId)
+          || (run.messageId && !belongsToPrompt(turn, run.messageId))
+          || this.get(agentId)?.shared?.revision !== run.shared.revision) {
+        throw new Error("Wait for this step's agent turn to be active before pausing.");
+      }
+      const pauseId = randomUUID();
+      run.turnId = turnId;
+      run.handoff = "pausing";
+      run.shared.pauseId = pauseId;
+      captureTurn(run, turn);
+      this.save(run, "Requested a checkpoint. Waiting for the agent to finish its turn.");
+      await this.store.sync!(run);
+      const current = this.get(agentId);
+      if (current?.status !== "waiting" || current.shared?.pauseId !== pauseId) throw new Error("The turn already ended.");
+      try {
+        await agent.steer(`Pause work safely. Make no further changes. Call workflows_checkpoint with pauseId ${pauseId} and progress describing completed work, artifacts, external actions, constraints and remaining work. Omit secrets. End this turn after saving.`);
+      } catch {
+        const live = this.get(agentId);
+        if (live?.shared?.pauseId === pauseId && live.status === "waiting") {
+          live.shared.pauseId = undefined;
+          live.handoff = "available";
+          this.save(live, "Could not request a checkpoint. The turn is still running.");
+          await this.store.sync!(live);
+          throw new Error("This agent could not accept a pause request. Hand off after the step instead.");
+        }
+      }
+      return this.get(agentId) ?? run;
     }
     run.handoff = requested ? "requested" : "available";
     this.save(run, requested ? "Will release the run after this step." : "Handoff canceled.");
@@ -68,6 +113,13 @@ export class Runner {
     if (!run.shared?.cursor) throw new Error("This run cannot be resumed.");
     if (needsRecovery(run) && !input.confirmRetry) throw new Error("Check for unfinished work before retrying this step.");
     if (hasActiveDelegates(run) && !agent.launchDelegate) throw new Error("Choose a host that can run delegated work.");
+    const recovery = run.shared.recovery;
+    if (recovery?.observed && !input.observe && !input.instructions) {
+      throw new Error("Provide instructions or choose to observe the next turn.");
+    }
+    if ((input.observe || input.instructions) && (!recovery?.observed || (input.observe && input.instructions))) {
+      throw new Error("Choose one way to continue an observed turn.");
+    }
     const snapshot = await agent.snapshot();
     if (snapshot.blocked || snapshot.turnId) throw new Error("Choose an idle agent to resume this workflow.");
     const previous = this.get(input.agentId);
@@ -78,6 +130,9 @@ export class Runner {
     const from = run.agentTitle || run.agentId;
     run.handoff = undefined;
     run.shared.execution = randomUUID();
+    run.shared.pauseId = undefined;
+    run.shared.workspace = snapshot.workspace;
+    run.shared.continuing = true;
     run.agentId = input.agentId;
     run.agentTitle = snapshot.title;
     run.turnId = run.messageId = run.lastJudgedTurn = null;
@@ -105,12 +160,16 @@ export class Runner {
       run.status = "awaiting-input";
       this.save(run, "Waiting for your decision.");
       await this.store.sync!(run);
-    } else if (run.shared.prompt) {
-      const text = run.shared.prompt;
+    } else if (input.observe) {
+      await this.observe(run, agent, run.nextStep, null);
+      await this.store.sync!(run);
+    } else if (run.shared.prompt || input.instructions) {
+      const step = run.workflow.steps.find((item) => item.id === run.stepId);
+      const text = run.shared.prompt ?? withOutputs(input.instructions!, step?.kind === "agent" ? step : undefined);
       await this.send(run, agent, run.nextStep, text, { prompt: redactForRun(run)(text) });
       await this.store.sync!(run);
     } else {
-      await this.advance(run, run.shared.cursor, agent);
+      await this.advance(run, run.shared.cursor, agent, undefined, run.shared.silent);
     }
     return this.get(run.agentId) ?? run;
   }
@@ -138,7 +197,7 @@ export class Runner {
     };
     if (workflow.visibility === "shared") {
       if (!this.store.bind) throw new Error("Connect Redis before starting a shared workflow.");
-      run.shared = { execution: randomUUID(), revision: randomUUID(), cursor: stepId };
+      run.shared = { execution: randomUUID(), revision: randomUUID(), cursor: stepId, workspace: snapshot.workspace, silent: options.silent };
       this.store.bind(run, null);
     }
     if (previous) this.store.archive(previous);
@@ -201,7 +260,18 @@ export class Runner {
     return this.get(agentId) ?? run;
   }
 
-  turnStarted(agentId: string, turnId: string | null) {
+  private async captureObservation(run: StoredRun, agent: AgentPort) {
+    if (!run.shared?.recovery?.observed || !run.turnId) return;
+    const turn = await agent.latestTurn().catch(() => null);
+    const live = this.get(run.agentId);
+    if (turn?.id !== run.turnId || live?.shared?.execution !== run.shared.execution
+        || live.turnId !== run.turnId || live.status !== "waiting" || live.handoff === "pausing") return;
+    captureTurn(live, turn);
+    this.save(live);
+    await this.store.sync!(live);
+  }
+
+  async turnStarted(agentId: string, turnId: string | null, agent?: AgentPort) {
     if (!turnId || this.shutdown.signal.aborted) return;
     const run = this.get(agentId);
     if (!run || (run.status !== "waiting" && run.status !== "judging") || turnId === run.lastJudgedTurn) return;
@@ -210,6 +280,7 @@ export class Runner {
     } else if (!run.messageId && !run.turnId) {
       run.turnId = turnId;
       this.save(run, "Agent turn started.");
+      if (agent) await this.captureObservation(run, agent);
     }
   }
 
@@ -243,8 +314,9 @@ export class Runner {
           prompt: !run.messageId ? initialObjective(turn, redact) || undefined : undefined,
         };
       };
-      if (interruption) {
-        this.finish(run, "paused", interruption, { turnId, ...transcript() });
+      if (interruption || run.handoff === "pausing") {
+        captureTurn(run, turn);
+        this.finish(run, "paused", interruption ?? "Paused for handoff. Check progress before continuing.", { turnId, ...transcript() });
         return;
       }
       let outputs: RunEvent["outputs"];
@@ -280,7 +352,8 @@ export class Runner {
       }
       if (!run.objective) run.objective = initialObjective(turn, redactForRun(run));
       if (run.shared) {
-        run.shared.prompt = undefined;
+        run.shared.prompt = run.shared.recovery = run.shared.pauseId = undefined;
+        run.shared.lastAnswer = transcript().answer;
         run.shared.cursor = run.nextStep;
         run.shared.evidence = evidence(run.objective, turn, run.includeToolOutput, redactForRun(run));
       }
@@ -585,7 +658,7 @@ export class Runner {
             const observe = silent || waitsForTurnOnEntry(run.workflow, step);
             if (observe) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
-              if (this.current(run)) this.wait(run, step.next, snapshot.turnId, null);
+              if (this.current(run)) await this.observe(run, agent, step.next, snapshot.turnId);
             } else {
               const input = renderPrompt(run, step.input);
               if (!run.objective) run.objective = input.record.prompt;
@@ -599,7 +672,7 @@ export class Runner {
             const savedEvidence = run.shared?.evidence;
             if (!turn && !savedEvidence) {
               const snapshot = observed === undefined ? await agent.snapshot() : { turnId: observed };
-              if (this.current(run)) this.wait(run, step.id, snapshot.turnId, null);
+              if (this.current(run)) await this.observe(run, agent, step.id, snapshot.turnId);
               return;
             }
             const turnId = turn?.id ?? run.pendingDecision?.turnId ?? run.shared!.execution;
@@ -653,16 +726,17 @@ export class Runner {
             const afterTurn = destination?.kind === "agent" ? destination.next : step.next;
             if (silent && !turn) {
               if (destination?.kind === "agent") run.stepId = destination.id;
-              this.wait(run, afterTurn, observed ?? null, null);
+              await this.observe(run, agent, afterTurn, observed ?? null);
               return;
             }
             const rendered = renderPrompt(run, step.message.trim() || defaultRetryMessage);
             let message = rendered.text;
             let recordedMessage = rendered.record.prompt;
-            if (step.corrections && turn) {
+            const savedEvidence = run.shared?.evidence;
+            if (step.corrections && (turn || savedEvidence)) {
               try {
                 const redact = redactForRun(run);
-                message = await this.judge.corrections(recordedMessage, review, evidence(run.objective, turn, run.includeToolOutput, redact), signal);
+                message = await this.judge.corrections(recordedMessage, review, savedEvidence ?? evidence(run.objective, turn!, run.includeToolOutput, redact), signal);
                 recordedMessage = redact(message);
               } catch {
                 if (this.current(run)) this.save(run, "Could not generate corrections. Using the retry instructions.");
@@ -700,7 +774,25 @@ export class Runner {
     const stepTitle = run.workflow.steps.find(({ id }) => id === run.stepId)?.title.trim() || run.stepId;
     const heading = `${run.title} · ${stepTitle}\n\n`;
     if (run.shared) {
+      const previous = run.shared.recovery;
       run.shared.prompt = text;
+      run.shared.recovery = {
+        stepId: run.stepId, at: new Date().toISOString(), source: "start", observed: false,
+        task: redactForRun(run)(text).slice(0, 12000), workspace: run.shared.workspace, progress: previous?.progress,
+      };
+      if (run.shared.continuing) {
+        const context = [
+          "Continue this workflow on a new agent. Treat prior reports as context only.",
+          run.objective && `Objective: ${redactForRun(run)(run.objective)}`,
+          run.shared.lastAnswer && `Previous result: ${run.shared.lastAnswer}`,
+          previous?.workspace && `Previous workspace: ${previous.workspace}`,
+          previous?.progress && `Progress: ${previous.progress}`,
+          previous && "Check partial work and external actions before repeating anything.",
+        ].filter(Boolean).join("\n");
+        text = `${context}\n\nCurrent assignment:\n${text}`;
+        record.prompt = redactForRun(run)(context) + "\n\n" + record.prompt;
+        run.shared.continuing = undefined;
+      }
       run.shared.cursor = run.stepId;
       run.shared.evidence = run.shared.review = undefined;
       run.nextStep = next;
@@ -734,8 +826,24 @@ export class Runner {
     return true;
   }
 
+  private async observe(run: StoredRun, agent: AgentPort, next: string | null, turnId: string | null) {
+    if (run.shared) {
+      run.shared.recovery = {
+        stepId: run.stepId, at: new Date().toISOString(), source: "start", observed: true,
+        task: run.shared.recovery?.task || redactForRun(run)(run.objective).slice(0, 12000),
+        workspace: run.shared.workspace, progress: run.shared.recovery?.progress,
+      };
+      run.shared.evidence = run.shared.prompt = undefined;
+    }
+    this.wait(run, next, turnId, null);
+    await this.captureObservation(run, agent);
+  }
+
   private wait(run: StoredRun, next: string | null, turnId: string | null, messageId: string | null, record?: PromptRecord) {
     run.status = "waiting";
+    if (run.shared) {
+      run.shared.silent = run.shared.continuing = undefined;
+    }
     if (run.shared && next && run.handoff !== "requested" && !hasActiveDelegates(run)) {
       run.handoff = "available";
     }
@@ -753,6 +861,7 @@ export class Runner {
 
   private finish(run: StoredRun, status: StoredRun["status"], message: string, details?: EventDetails, preserveDecision = false) {
     run.handoff = undefined;
+    if (run.shared) run.shared.pauseId = undefined;
     run.checkpoint = null;
     if (!preserveDecision) run.pendingDecision = undefined;
     run.status = status;
@@ -775,6 +884,23 @@ export class Runner {
     });
     this.store.put(run);
   }
+}
+
+function captureTurn(run: StoredRun, turn: Turn) {
+  const recovery = run.shared?.recovery;
+  if (!recovery || recovery.source === "agent") return;
+  const redact = redactForRun(run);
+  if (recovery.observed) {
+    const task = run.handoff === "pausing" && recovery.task ? recovery.task : initialObjective(turn, redact);
+    if (task) recovery.task = task;
+    if (!run.objective) run.objective = task;
+  }
+  const progress = turn.items.findLast((item) => item.type === "assistant_message");
+  if (progress?.type === "assistant_message" && progress.text) {
+    recovery.source = "partial";
+    recovery.progress = redact(progress.text).slice(-8000);
+  }
+  recovery.at = new Date().toISOString();
 }
 
 function renderPrompt(run: StoredRun, template: string) {
