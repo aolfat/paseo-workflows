@@ -17,9 +17,11 @@ interface Binding {
 function sharedSnapshot(value: unknown) {
   const run = storedRunSchema.parse(value);
   const shared = run.shared;
-  // Older snapshots did not record silent starts. Never substitute a send prompt for a missing assignment.
+  // A legacy observer can also be interrupted while reading the completed turn, or fail to read it.
+  const interruptedObservation = run.status === "waiting" || run.status === "paused"
+    || ((run.status === "judging" || run.status === "error") && run.lastJudgedTurn !== null);
   if (shared && !shared.recovery && !shared.prompt && !shared.evidence && !run.messageId && !run.checkpoint
-      && (run.status === "waiting" || run.status === "paused") && shared.cursor === run.stepId
+      && interruptedObservation && shared.cursor === run.stepId
       && run.workflow.steps.some((step) => step.id === run.stepId && (step.kind === "agent" || step.kind === "decision"))) {
     shared.recovery = { source: "legacy", observed: true, stepId: run.stepId,
       at: run.events.at(-1)?.time ?? "", task: "" };

@@ -53,8 +53,12 @@ export function historyRedactor(fields: InputValues[]) {
   return (text: string) => scrub(longestFirst.reduce((value, secret) => value.replaceAll(secret, "[redacted]"), text));
 }
 
+export function userInstructions(turn: Turn, redact = scrub) {
+  return redact(turn.items.flatMap((item) => item.type === "user_message" ? [item.text] : []).join("\n"));
+}
+
 export function initialObjective(turn: Turn, redact = scrub) {
-  return redact(turn.items.flatMap((item) => item.type === "user_message" ? [item.text] : []).join("\n")).slice(0, 12000);
+  return userInstructions(turn, redact).slice(0, 12000);
 }
 
 export function evidence(objective: string, turn: Turn, includeToolOutput: boolean, redact = scrub) {

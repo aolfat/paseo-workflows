@@ -222,11 +222,11 @@ test("an exhausted delegate cannot be offered or claimed as a retry", async (t) 
   await assert.rejects(b.resume(paused, true), /changed/);
 });
 
-async function observe(a, turn) {
+async function observe(a, turn, objective = "") {
   a.agent.snapshot = async () => ({ turnId: turn?.id ?? null, blocked: false, workspace: "/original" });
   a.agent.latestTurn = async () => turn;
   const w = workflow();
-  return a.runner.start(w, runOptionsSchema.parse({ workflowId: w.id, agentId: "a", silent: true }), a.agent);
+  return a.runner.start(w, runOptionsSchema.parse({ workflowId: w.id, agentId: "a", silent: true, objective }), a.agent);
 }
 
 test("an abrupt crash keeps the initial observed task and never silently dispatches the configured prompt", async (t) => {
@@ -250,6 +250,13 @@ test("an abrupt crash keeps the initial observed task and never silently dispatc
   assert.equal(b.messages.length, 0);
 });
 
+async function removeRecovery(a, run) {
+  const before = await a.backend.snapshot(run.id);
+  delete run.shared.recovery;
+  run.shared.revision = randomUUID();
+  await a.backend.commit(run.id, before, JSON.stringify(run), randomUUID(), false, true);
+}
+
 test("a legacy snapshot with no prompt requires explicit instructions", async (t) => {
   const prefix = isolatedPrefix(t);
   const a = await host(t, prefix, "a");
@@ -258,14 +265,108 @@ test("a legacy snapshot with no prompt requires explicit instructions", async (t
   a.runner.agentUnavailable("a");
   await a.store.drain();
   const run = a.runner.get("a");
-  const before = await a.backend.snapshot(run.id);
-  delete run.shared.recovery;
-  run.shared.revision = randomUUID();
-  await a.backend.commit(run.id, before, JSON.stringify(run), randomUUID(), false, true);
+  await removeRecovery(a, run);
   assert.equal((await a.store.listShared(run.workflowId))[0].recovery.source, "legacy");
   await assert.rejects(b.resume(run, true), /instructions/);
   await b.resume(run, true, { observe: true });
   assert.deepEqual(b.messages, []);
+});
+
+test("a legacy observation that failed to read the completed turn cannot replay the configured prompt", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  await observe(a, { id: "lost", items: [] });
+  a.agent.latestTurn = async () => { throw new Error("Turn unavailable"); };
+  await a.runner.turnEnded("a", "lost", "completed", a.agent);
+  await a.store.drain();
+  const run = a.runner.get("a");
+  assert.equal(run.status, "error");
+  await removeRecovery(a, run);
+  await assert.rejects(b.resume(run, true), /instructions/);
+  assert.deepEqual(b.messages, []);
+  assert.equal((await a.store.listShared(run.workflowId))[0].recovery.source, "legacy");
+  await b.resume(run, true, { instructions: "Review the draft." });
+  assert.match(b.messages[0].text, /Review the draft/);
+  assert.doesNotMatch(b.messages[0].text, /Find facts/);
+});
+
+test("a pause captures user corrections before steering, even with an agent checkpoint", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const turn = { id: "editing", items: [{ type: "user_message", text: "Send the report." }] };
+  const run = await observe(a, turn);
+  turn.items.push({ type: "user_message", text: "Draft only. Do not send." });
+  a.agent.steer = async (text) => { turn.items.push({ type: "user_message", text }); };
+  const pause = await a.runner.handoff({ agentId: "a", runId: run.id, requested: true, pause: true }, a.agent);
+  await a.runner.checkpoint("a", pause.shared.pauseId, "Prepared report.md");
+  await a.runner.turnEnded("a", turn.id, "completed", a.agent);
+  await a.store.drain();
+  const [entry] = await a.store.listShared(run.workflowId);
+  assert.equal(entry.recovery.task, "Send the report.\nDraft only. Do not send.");
+  await b.resume(a.runner.get("a"), true, { instructions: entry.recovery.task });
+  assert.match(b.messages[0].text, /Current assignment:\nSend the report\.\nDraft only\. Do not send\./);
+  assert.doesNotMatch(b.messages[0].text, /workflows_checkpoint|pauseId/);
+});
+
+test("a long observation keeps the latest correction and preserves an explicit judge objective", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const turn = { id: "long", items: [{ type: "user_message", text: "x".repeat(12000) }] };
+  const run = await observe(a, turn, "Check accuracy.");
+  turn.items.push({ type: "user_message", text: "Do not publish. token=hidden" });
+  a.agent.steer = async (text) => { turn.items.push({ type: "user_message", text }); };
+  await a.runner.handoff({ agentId: "a", runId: run.id, requested: true, pause: true }, a.agent);
+  await a.runner.turnEnded("a", turn.id, "completed", a.agent);
+  await a.store.drain();
+  const paused = a.runner.get("a");
+  const { task } = paused.shared.recovery;
+  assert.equal(task.length, 12000);
+  assert.match(task, /Do not publish\. token=\[redacted\]$/);
+  const resumed = await b.resume(paused, true, { instructions: task });
+  assert.equal(resumed.objective, "Check accuracy.");
+  assert.doesNotMatch(b.messages[0].text, /hidden|workflows_checkpoint/);
+});
+
+test("a pause acknowledgment preserves earlier progress without an agent checkpoint", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const turn = { id: "draft", items: [{ type: "user_message", text: "Prepare the draft." }] };
+  const run = await observe(a, turn);
+  turn.items.push({ type: "assistant_message", text: "Saved report.md. token=hidden" });
+  a.agent.steer = async (text) => { turn.items.push({ type: "user_message", text }); };
+  await a.runner.handoff({ agentId: "a", runId: run.id, requested: true, pause: true }, a.agent);
+  turn.items.push({ type: "assistant_message", text: "Paused." });
+  await a.runner.turnEnded("a", turn.id, "completed", a.agent);
+  await a.store.drain();
+  const paused = a.runner.get("a");
+  const { task, progress } = paused.shared.recovery;
+  assert.equal(progress, "Saved report.md. token=[redacted]\nPaused.");
+  assert.equal(task, "Prepare the draft.");
+  await b.resume(paused, true, { instructions: task });
+  assert.match(b.messages[0].text, /Saved report\.md/);
+  assert.doesNotMatch(b.messages[0].text, /hidden|workflows_checkpoint/);
+});
+
+test("a rejected pause leaves a scheduled handoff in place", async (t) => {
+  const a = await host(t, isolatedPrefix(t), "a");
+  const turn = { id: "busy", items: [{ type: "user_message", text: "Count ships." }] };
+  const run = await observe(a, turn);
+  const request = { agentId: "a", runId: run.id, requested: true };
+  await a.runner.handoff(request);
+  a.agent.steer = async () => { throw new Error("Steering unsupported"); };
+  await assert.rejects(a.runner.handoff({ ...request, pause: true }, a.agent), /could not accept/);
+  const waiting = a.runner.get("a");
+  assert.equal(waiting.handoff, "requested");
+  assert.equal(waiting.shared.pauseId, undefined);
+  turn.items.push({ type: "assistant_message", text: '```json\n{"summary":"Four ships"}\n```' });
+  await a.runner.turnEnded("a", turn.id, "completed", a.agent);
+  await a.store.drain();
+  assert.equal(a.runner.get("a").handoff, "released");
+  assert.equal(await a.backend.leased(run.id), false);
 });
 
 test("a requested pause saves a single agent note and releases only when the turn ends", async (t) => {

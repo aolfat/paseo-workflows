@@ -3,7 +3,7 @@ import { canRetryDecision, isRunning, type ApprovalReceipt, type checkpointReply
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
 import { defaultConcurrency, defaultRetryMessage, delegateKey, delegateStepId, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type ForeachStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
-import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, type Turn } from "./evidence.ts";
+import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, userInstructions, type Turn } from "./evidence.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
@@ -79,10 +79,12 @@ export class Runner {
         throw new Error("Wait for this step's agent turn to be active before pausing.");
       }
       const pauseId = randomUUID();
+      const priorHandoff = run.handoff;
       run.turnId = turnId;
+      // Capture any user corrections before steering adds its own message to the turn.
+      captureTurn(run, turn);
       run.handoff = "pausing";
       run.shared.pauseId = pauseId;
-      captureTurn(run, turn);
       this.save(run, "Requested a checkpoint. Waiting for the agent to finish its turn.");
       await this.store.sync!(run);
       const current = this.get(agentId);
@@ -93,10 +95,12 @@ export class Runner {
         const live = this.get(agentId);
         if (live?.shared?.pauseId === pauseId && live.status === "waiting") {
           live.shared.pauseId = undefined;
-          live.handoff = "available";
+          live.handoff = priorHandoff;
           this.save(live, "Could not request a checkpoint. The turn is still running.");
           await this.store.sync!(live);
-          throw new Error("This agent could not accept a pause request. Hand off after the step instead.");
+          throw new Error(priorHandoff === "requested"
+            ? "This agent could not accept a pause request. It will still hand off after this step."
+            : "This agent could not accept a pause request. Hand off after the step instead.");
         }
       }
       return this.get(agentId) ?? run;
@@ -128,6 +132,8 @@ export class Runner {
     }
     if (previous && previous.id !== run.id) this.store.archive(previous);
     const from = run.agentTitle || run.agentId;
+    // Only infer an objective once the observed assignment is final. Keep an explicit one intact.
+    if (recovery?.observed && !run.objective) run.objective = recovery.task;
     run.handoff = undefined;
     run.shared.execution = randomUUID();
     run.shared.pauseId = undefined;
@@ -890,15 +896,19 @@ function captureTurn(run: StoredRun, turn: Turn) {
   const recovery = run.shared?.recovery;
   if (!recovery || recovery.source === "agent") return;
   const redact = redactForRun(run);
-  if (recovery.observed) {
-    const task = run.handoff === "pausing" && recovery.task ? recovery.task : initialObjective(turn, redact);
+  if (recovery.observed && run.handoff !== "pausing") {
+    // Prefer the latest corrections when a turn exceeds the checkpoint limit.
+    const task = userInstructions(turn, redact).slice(-12000);
     if (task) recovery.task = task;
-    if (!run.objective) run.objective = task;
   }
   const progress = turn.items.findLast((item) => item.type === "assistant_message");
   if (progress?.type === "assistant_message" && progress.text) {
     recovery.source = "partial";
-    recovery.progress = redact(progress.text).slice(-8000);
+    const latest = redact(progress.text).slice(-8000);
+    const prior = recovery.progress;
+    // A final acknowledgment should not displace the work recorded before steering.
+    recovery.progress = run.handoff === "pausing" && prior && prior !== latest
+      ? `${prior}\n${latest}`.slice(0, 8000) : latest;
   }
   recovery.at = new Date().toISOString();
 }
