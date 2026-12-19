@@ -30,10 +30,15 @@ export function registerWorkflowCommands(client: PluginClientContext) {
       id: "run", title: "Run a workflow on this agent", icon: "Workflow", context: "agent",
       run: (context) => openBuilder(context, undefined, context.agent.id),
     }),
+    client.addAction({
+      id: "live-runs", title: "Open Live Runs", icon: "Workflow", context: "workspace",
+      run: ({ workspaceLayout }) => { workspaceLayout.open({ panelId: "live-runs", params: {} }); },
+    }),
     client.addKeybinding({ action: "open", combo: "Mod+Alt+O" }),
     client.addKeybinding({ action: "run", combo: "Mod+Alt+R" }),
     client.addCommandCenterItem({ id: "open-workflows-tab", action: "open" }),
     client.addCommandCenterItem({ id: "run-workflow-agent", action: "run" }),
+    client.addCommandCenterItem({ id: "open-live-runs", action: "live-runs" }),
     client.addSlashCommand({
       name: "workflows",
       description: "Open the workflow builder",

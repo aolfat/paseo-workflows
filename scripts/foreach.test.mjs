@@ -8,6 +8,7 @@ import { runOptionsSchema } from "../shared/run.ts";
 import { loopRoutes, removeStep, routes, setRoute, stepTypes, workflowSchema } from "../shared/workflow.ts";
 import { Runner } from "../server/runner.ts";
 import { simulate, simulationSchema } from "../server/simulate.ts";
+import { WorkspaceStore } from "../server/workspace-store.ts";
 import { Store } from "../server/store.ts";
 
 const agentId = "loop-agent";
@@ -280,6 +281,23 @@ test("runs items in parallel up to the limit, retries a failed item, and keeps r
   assert.equal(run.status, "awaiting-input");
   assert.equal(run.checkpoint.message, "Merge api from fix-api? (completed)");
   assert.equal((await f.answer("approved")).checkpoint.message, "Merge billing from ? (failed)");
+});
+
+test("Live Runs reports local loop progress without counting retries as completed items", async (t) => {
+  const f = fixture(t, fanOutWorkflow());
+  const live = new WorkspaceStore(f.store);
+  const run = await f.start({ services: "api\nbilling\nsearch" });
+  const initial = await live.listLive();
+  assert.equal(initial.redis, "unconfigured");
+  assert.equal(initial.runs[0].progress, "0 of 3 succeeded");
+  await f.finish(f.launches[1], {}, "failed");
+  await f.finish(f.launches[0], { branch: "fix-api" });
+  assert.equal((await live.listLive()).runs[0].progress, "1 of 3 succeeded");
+  await f.finish(f.launches[3], { branch: "fix-search" });
+  await f.finish(f.launches[2], {}, "failed");
+  assert.equal((await live.listLive()).runs[0].progress, "Item 1 of 3");
+  f.runner.stop(agentId, run.id);
+  assert.deepEqual((await live.listLive()).runs, []);
 });
 
 test("stops the running items when the run is stopped", async (t) => {

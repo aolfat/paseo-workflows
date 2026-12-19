@@ -7,8 +7,8 @@ import { InputFields } from "./input-fields";
 
 const send = (message: object) => window.parent.postMessage(message, "*");
 
-export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
-  workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void;
+export function RunPanel({ workflow, saved, preferredAgent, close, onRun, focusedRunId }: {
+  focusedRunId?: string; workflow: Workflow; saved: boolean; preferredAgent?: string; close: () => void;
   onRun: (run: RunSummary | null) => void;
 }) {
   const [agents, setAgents] = useState<RunAgent[] | null>(null);
@@ -31,8 +31,11 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
       if (source !== window.parent) return;
       if (data?.type === "run.agents" && Array.isArray(data.agents)) {
         const found = data.agents as RunAgent[];
-        setAgents(found);
-        setAgentId((previous) => found.some(({ id }) => id === previous) ? previous : found.length === 1 ? found[0].id : "");
+        // The dashboard can open a run outside the current workspace's agent list.
+        const options = focusedRunId && preferredAgent && !found.some(({ id }) => id === preferredAgent)
+          ? [{ id: preferredAgent, label: preferredAgent, running: true }, ...found] : found;
+        setAgents(options);
+        setAgentId((previous) => options.some(({ id }) => id === previous) ? previous : options.length === 1 ? options[0].id : "");
       }
       if (data?.type === "run.shared.list") {
         const parsed = sharedRunInfoSchema.array().safeParse(data.runs);
@@ -50,7 +53,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [agentId]);
+  }, [agentId, focusedRunId, preferredAgent]);
 
   useEffect(() => send({ type: "run.agents" }), []);
   useEffect(() => {
@@ -68,7 +71,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
     return () => window.clearInterval(interval);
   }, [agentId, working]);
 
-  const active = result?.agentId === agentId ? result : null;
+  const active = result?.agentId === agentId && (!focusedRunId || result.id === focusedRunId) ? result : null;
   useEffect(() => onRun(active?.workflowId === workflow.id ? active : null), [active, onRun, workflow.id]);
   useEffect(() => () => onRun(null), [onRun]);
   const running = Boolean(active && isRunning(active.status));
@@ -81,7 +84,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
   const stepTitle = (id?: string) => id ? workflow.steps.find((step) => step.id === id)?.title || id : "Workflow";
   return <>
     <div className="inspector-head">
-      <div><span className="eyebrow">WORKFLOW</span><h2>Run workflow</h2></div>
+      <div><span className="eyebrow">WORKFLOW</span><h2>{focusedRunId ? "Run controls" : "Run workflow"}</h2></div>
       <button className="icon-button" type="button" aria-label="Close run panel" onClick={close}>×</button>
     </div>
     <div className="section">
@@ -103,7 +106,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
       {shared && <>
         <p className="help">Shared runs include inputs, results, workspace paths and messages from the observed turn. Files stay on the original machine.</p>
         {runs.length > 0 && <div className="section-head"><h3>Shared runs</h3></div>}
-        {runs.map((item) => {
+        {runs.filter((item) => !focusedRunId || item.runId === focusedRunId).map((item) => {
           const current = active?.id === item.runId && running;
           const recovery = item.recovery;
           const { revision } = item;
@@ -155,6 +158,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
           setError("");
           send({ type: "run.handoff", agentId, runId: active.id, requested: event.target.checked });
         }} /> Hand off after this step</label></>)}
+      {!focusedRunId && <>
       <label className="field">Start at<select value={stepId} onChange={(event) => setStepId(event.target.value)}>
         {workflow.steps.map((step) => <option key={step.id} value={step.id}>{step.title || stepTypes[step.kind].label}</option>)}
       </select></label>
@@ -174,7 +178,8 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
       {!saved && <p className="help">Save the workflow before starting it.</p>}
       {needsSilentStart && <p className="help">Choose silent start to attach to this running agent.</p>}
       {invalid && !running && <p className="run-error" role="status">{invalid.message}</p>}
-      {(inputError || error) && <p className="run-error" role="alert">{inputError || error}</p>}
+      </>}
+      {(error || (!focusedRunId && inputError)) && <p className="run-error" role="alert">{error || inputError}</p>}
       {running
         ? <button type="button" className="button danger" disabled={working} onClick={() => {
           if (!active) return;
@@ -182,7 +187,7 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
           setError("");
           send({ type: "run.stop", agentId, id: active.id });
         }}>Stop workflow</button>
-        : <button type="button" className="button accent" disabled={!saved || !agentId || working || needsSilentStart || Boolean(invalid || inputError) || missing}
+        : !focusedRunId && <button type="button" className="button accent" disabled={!saved || !agentId || working || needsSilentStart || Boolean(invalid || inputError) || missing}
           onClick={() => {
             setWorking(true);
             setError("");

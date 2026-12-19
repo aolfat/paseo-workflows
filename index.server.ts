@@ -8,7 +8,7 @@ import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring"
 import { canRetryDecision, pendingRunAction, pendingRunsInput, runSummarySchema, type ApprovalReceipt } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
-import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
+import { requestHandoff, listLiveRuns, listSharedRuns, resumeRun } from "./shared/contracts";
 import { RedisBackend, storageConfig } from "./server/redis-store";
 import { WorkspaceStore } from "./server/workspace-store";
 import { apiKey, openai, verifyOpenAIFile } from "./server/openai";
@@ -89,10 +89,11 @@ export default function contribute(server: PluginServerContext) {
   const home = process.env.PASEO_HOME || join(homedir(), ".paseo");
   const stateDir = process.env.WORKFLOWS_STATE_DIR || join(home, "workflows");
   const storage = storageConfig(stateDir);
+  const machine = hostId(home);
   const backend = storage.redisUrl
-    ? new RedisBackend({ url: storage.redisUrl, prefix: storage.prefix, hostId: hostId(home) })
+    ? new RedisBackend({ url: storage.redisUrl, prefix: storage.prefix, hostId: machine })
     : undefined;
-  const store = new WorkspaceStore(new Store(stateDir), backend);
+  const store = new WorkspaceStore(new Store(stateDir), backend, machine);
   store.local.restore();
   // A disconnected Redis must not block private workflows. The client retries in the background.
   const opening = backend?.open().catch((error: unknown) => console.error("[workflows] Could not open Redis.", error));
@@ -242,9 +243,13 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(requestHandoff, async (input, { paseo }) =>
     summarize(await runner.handoff(input, agentPort(paseo, input.agentId))));
-  server.handle(listSharedRuns, async ({ workflowId }) => {
+  server.handle(listLiveRuns, async ({ runId }) => {
     await ready;
-    return store.listShared(workflowId);
+    return store.listLive(runId);
+  });
+  server.handle(listSharedRuns, async ({ workflowId, runId }) => {
+    await ready;
+    return store.listShared(workflowId, runId);
   });
   server.handle(resumeRun, async (input, { paseo }) => {
     latestPaseo = paseo;

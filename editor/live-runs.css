@@ -1,0 +1,36 @@
+.live-list { overflow: auto; padding: 0 clamp(14px, 3vw, 40px) 24px; }
+.live-tools, .live-tools > div { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.live-tools { justify-content: space-between; padding: 22px 0; gap: 14px; }
+.live-tools button, .live-tools input {
+  padding: 9px 11px; border: 1px solid transparent; border-radius: 7px; background: transparent;
+  font-size: 13px; color: var(--muted);
+}
+.live-tools button span { margin-left: 4px; font-variant-numeric: tabular-nums; }
+.live-tools button:hover, .live-row:hover { background: var(--panel); }
+.live-tools button[aria-pressed=true] { background: #253c38; color: var(--accent); border-color: #41675e; }
+.live-tools input { width: min(260px,100%); background: var(--input); border-color: var(--line); color: inherit; }
+.live-grid {
+  display: grid; grid-template-columns: 1.25fr 1fr 1.15fr minmax(148px, 1fr) 76px;
+  align-items: center; gap: 14px; padding: 13px 12px; text-align: left;
+}
+.live-row {
+  background: transparent; border: 0; border-top: 1px solid var(--line); width: 100%;
+  font-size: 14px; font-weight: 550; line-height: 1.45; padding-block: 17px;
+}
+.live-row > span, .live-summary { overflow-wrap: anywhere; min-width: 0; }
+.live-row small, .live-row time, .live-connection, .live-summary p { display: block; font-size: 12px; color: var(--muted); font-weight: 400; }
+.live-row small { margin-top: 3px; }
+.live-state { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 8px; color: var(--accent); }
+.live-state::before { content: ""; height: 7px; width: 7px; flex: none; border-radius: 50%; background: currentColor; }
+.live-state[data-group="Waiting"] { color: #f4cb84; }
+.live-state[data-group="Needs attention"] { color: #f3a2a9; }
+.live-warning { color: #f4cb84; background: #342e24; padding: 12px 24px; font-size: 13px; }
+.live-empty { text-align: center; padding: 12vh 16px; font-size: 14px; color: var(--muted); }
+.live .heading { max-width: 100%; }
+@media (max-width: 760px) {
+  .live-grid.eyebrow { display: none; }
+  .live-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding-inline: 4px; gap: 10px; }
+  .live-row .live-state { grid-row: 1; grid-column: 2; }
+  .live-tools button { padding: 7px; font-size: 12px; }
+  .live-tools input { width: 100%; }
+}

@@ -36,7 +36,7 @@ function setup() {
 test("registers assignable shortcuts and shares their actions with the Command Center", () => {
   const { actions, bindings, commandCenterItems, context, opened } = setup();
   assert.deepEqual(bindings, [{ action: "open", combo: "Mod+Alt+O" }, { action: "run", combo: "Mod+Alt+R" }]);
-  assert.deepEqual(commandCenterItems.map(({ action }) => action), ["open", "run"]);
+  assert.deepEqual(commandCenterItems.map(({ action }) => action), ["open", "run", "live-runs"]);
   assert.equal(actions.open.context, "workspace");
   assert.equal(actions.run.context, "agent");
   actions.open.run(context);
@@ -44,6 +44,13 @@ test("registers assignable shortcuts and shares their actions with the Command C
   assert.deepEqual(opened.map(({ panelId, params }) => [panelId, params.agentId]), [
     ["builder", undefined], ["builder", "agent-1"],
   ]);
+});
+
+test("Live Runs opens its own workspace tab without an agent or workflow selection", () => {
+  const { actions, context, opened } = setup();
+  assert.equal(actions["live-runs"].context, "workspace");
+  actions["live-runs"].run(context);
+  assert.deepEqual(opened, [{ panelId: "live-runs", params: {} }]);
 });
 
 test("composer commands target the selected workflow and preserve the current agent for Run", async () => {

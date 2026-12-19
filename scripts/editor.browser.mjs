@@ -1000,3 +1000,65 @@ test("sets the people a checkpoint asks in Slack", { timeout: 15000 }, async (t)
   await page.waitForFunction(() => window.saved.steps.find(({ id }) => id === "consent").approvers === undefined);
   assert.equal(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").requireEveryone), undefined);
 });
+
+test("Live Runs filters across hosts, opens the pinned step and scopes controls to one run", { timeout: 20000 }, async (t) => {
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 820 } });
+  page.setDefaultTimeout(5500);
+  const workflow = { ...createWorkflow("report", "Weekly report"), visibility: "shared" };
+  const row = {
+    id: "42ffea83-8ff2-4468-b447-d3ef03abf408", workflowId: workflow.id, title: workflow.title,
+    agentId: "alpha", agentTitle: "Researcher", host: "Mac Studio", shared: true, local: true,
+    leased: true, resumable: true, status: "waiting", state: "Running", stepId: "agent", step: "Work the task",
+    updatedAt: new Date().toISOString(), progress: "Item 3 of 10",
+  };
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:780px;border:0"></iframe>
+    <script>
+      const workflow = ${JSON.stringify(workflow)}, row = ${JSON.stringify(row)};
+      window.messages = [];
+      window.redis = "connected";
+      window.addEventListener("message", ({data, source}) => {
+        messages.push(data);
+        const reply = (value) => source.postMessage(value, "*");
+        if (data.type === "workflow.ready") reply({ type: "workflow.live" });
+        if (data.type === "live.list") reply({ type: "live.result", request: data.request, result: {
+          redis, workflow: data.runId === row.id ? workflow : undefined,
+          runs: redis === "offline" ? [] : [row, { ...row, title: "Deploy", id: crypto.randomUUID(), host: "Remote",
+            local: false, leased: false, state: "Interrupted" }],
+        } });
+        if (data.type === "run.agents") reply({ type: "run.agents", agents: [{ id: "alpha", label: "Researcher", running: true }] });
+        if (data.type === "run.get") reply({ type: "run.result", agentId: row.agentId, run: {
+          id: row.id, workflowId: row.workflowId, title: row.title, agentId: row.agentId, stepId: row.stepId,
+          retries: {}, events: [], status: "waiting", handoff: "available",
+        } });
+      });
+    </script>` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByText("Item 3 of 10").first().waitFor();
+  const rows = frame.locator(".live-row");
+  assert.equal(await rows.count(), 2);
+  await frame.getByRole("button", { name: /Needs attention/ }).click();
+  assert.equal(await rows.count(), 1);
+  assert.match(await rows.innerText(), /Remote/);
+  await frame.getByRole("button", { name: /All 2/ }).click();
+  await frame.getByLabel("Search runs").fill("studio");
+  assert.equal(await rows.count(), 1);
+  await rows.click();
+  await frame.locator(".step-card.selected").getByText("Work the task").waitFor();
+  await frame.getByText("Pause and hand off").waitFor();
+  assert.equal(await frame.getByText("Start workflow").count(), 0);
+  assert.equal(await page.evaluate(() => messages.some((m) => ["run.start", "run.resume", "run.checkpoint", "run.handoff"].includes(m.type))), false);
+  await frame.getByText("Pause and hand off").click();
+  await page.waitForFunction(() => messages.some((m) => m.type === "run.handoff" && m.pause));
+  assert.equal(await page.evaluate(() => messages.find((m) => m.type === "run.handoff").runId), row.id);
+  await frame.getByRole("button", { name: /Live Runs/ }).click();
+  await page.evaluate(() => { window.redis = "offline"; });
+  await frame.getByText(/Shared runs are unavailable/).waitFor();
+  assert.equal(await rows.count(), 0);
+});

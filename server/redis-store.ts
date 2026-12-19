@@ -35,6 +35,7 @@ export class RedisBackend implements StoreBackend {
   private readonly channel: string;
   private readonly client: Client;
   private readonly subscriber: Client;
+  readonly hostId: string;
   readonly leaseMs: number;
   private readonly log: Log;
   private pending: Promise<void> = Promise.resolve();
@@ -43,6 +44,7 @@ export class RedisBackend implements StoreBackend {
   private lastWrite: Promise<void> = Promise.resolve();
 
   constructor(options: RedisBackendOptions) {
+    this.hostId = options.hostId;
     this.prefix = options.prefix ?? "paseo-workflows:";
     this.hostPrefix = `${this.prefix}hosts:${options.hostId}:`;
     this.channel = `${this.prefix}changes`;
@@ -188,6 +190,16 @@ export class RedisBackend implements StoreBackend {
 
   async snapshot(id: string) {
     return this.client.get(this.keyFor(`shared-${id}.json`));
+  }
+
+  get liveReady() { return this.available && this.subscriber.isReady; }
+
+  *sharedDocuments() {
+    for (const [name, raw] of this.cache) if (name.startsWith("shared-")) yield [name, raw] as const;
+  }
+
+  async leaseOwners(ids: string[]) {
+    return ids.length ? this.client.mGet(ids.map((id) => `${this.prefix}leases:${id}`)) : [];
   }
 
   async leased(id: string) {
