@@ -1,4 +1,4 @@
-import { loopBody, loopFields, loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
+import { approvalError, loopBody, loopFields, loopRoutes, routes, workflowSchema, type InputValue, type InputValues, type Step, type Workflow, type WorkflowLayout, type draftWorkflowSchema } from "./workflow.ts";
 import { inputFields, inputText } from "./inputs.ts";
 import type { z } from "zod";
 
@@ -209,7 +209,11 @@ export function preflight(workflow: Workflow, entry?: string): Diagnostic[] {
         error(`"${step.title}" needs at least two distinct outcome names.`);
       }
     }
-    if (step.kind === "checkpoint" && !step.message.trim()) error(`Describe what "${step.title}" needs approved.`);
+    if (step.kind === "checkpoint") {
+      if (!step.message.trim()) error(`Describe what "${step.title}" needs approved.`);
+      const problem = approvalError(step);
+      if (problem) error(`"${step.title}" · ${problem}`);
+    }
     if (step.kind === "delegate" && !step.input.trim()) error(`Add instructions for "${step.title}".`);
     if (step.kind === "await") {
       if (!step.delegates.length || new Set(step.delegates).size !== step.delegates.length) {

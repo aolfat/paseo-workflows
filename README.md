@@ -76,6 +76,67 @@ Open **History** in the builder to see the graph used by a run. Step through its
 
 Open **Versions** to preview a past definition or restore it as a new version. A run uses the definition it started with.
 
+## Ask for approval in Slack
+
+Paseo records votes and decides when a Checkpoint can continue. Slack is currently the only notification channel. Each person gets a direct message with the question and **Approve** and **Decline** buttons. By default, the first answer decides the checkpoint. In this mode you can also answer in Paseo to close the Slack messages.
+
+For private workflows, keep Paseo running on the original machine. After a restart, open the run or **Pending workflow actions** before replying in Slack. A restart keeps recorded votes and retries missing deliveries.
+
+For shared workflows, resume the pending run on the destination agent before answering in Slack. Use the same Slack app and workspace on the new host. Redis keeps the checkpoint ID, recorded votes and Slack message addresses, so approvers can use the original buttons. Credentials stay on each host. Update all hosts before using shared Slack checkpoints so older runners cannot omit votes or approval requirements.
+
+Keep one active Socket Mode listener for the app on the host handling approvals. Clicks are processed locally. If a click reaches the old host, it cannot move the run forward. Disconnect the old listener and retry on the original message.
+
+Check the recipients before running an imported workflow. Slack receives the workflow, step and agent names and the rendered question. Keep secrets out of those fields.
+
+### Connect Slack
+
+1. Create a Slack app at <https://api.slack.com/apps> with **From a manifest**, using the manifest below.
+2. Under **Basic Information**, create an **App-Level Token** with the `connections:write` scope.
+3. Select **Install to Workspace**, then copy the **Bot User OAuth Token** from **OAuth & Permissions**.
+4. On the daemon host, save both tokens in `~/.paseo/workflows/slack.env` and set the file permissions to `600`.
+
+   ```sh
+   SLACK_BOT_TOKEN=<bot token>
+   SLACK_APP_TOKEN=<app-level token>
+   ```
+
+   The same two values also work in the OpenAI `.env` file or in the daemon’s environment.
+5. Reload the plugin with `paseo plugin reload workflows`.
+
+```yaml
+display_information:
+  name: Paseo Workflows
+features:
+  app_home:
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: true
+  bot_user:
+    display_name: Paseo Workflows
+    always_online: false
+oauth_config:
+  scopes:
+    bot:
+      - chat:write
+      - users:read
+      - users:read.email
+settings:
+  interactivity:
+    is_enabled: true
+  socket_mode_enabled: true
+```
+
+### Choose who to ask
+
+Select a Checkpoint and search **Ask in Slack** by name, handle or email. Select a person to add them. Use **Enter emails manually** to paste a comma-separated list or edit addresses if search is unavailable. Leave the list empty to keep the checkpoint in Paseo.
+
+The picker shows active members whose email is visible to the Slack app. It displays profile photos from Slack or Gravatar when available and uses initials otherwise. Paseo caches directory results in memory for five minutes. Workflows save only the email addresses. Slack checks each address again for delivery and when someone answers.
+
+There is no fixed approver count. Requests go out in batches of five without waiting for votes between batches. If Slack rate-limits a request, Paseo waits for Slack’s retry interval and retries up to three times. Check the run history for missing accounts and delivery failures.
+
+Turn on **Require everyone** to continue on the **Approve** path only after each listed person approves in Slack. One decline takes the **Decline** path. Paseo shows approval progress and records each vote in the run history.
+
+A Checkpoint that collects extra fields sends the message without buttons. The approver answers in Paseo, so **Require everyone** is unavailable on that step.
+
 ## Share a workflow
 
 1. Open **Workflow settings** → **Import and export** and select **Export JSON**. Copy the selected definition. It includes the graph, prompts, schemas, and layout.

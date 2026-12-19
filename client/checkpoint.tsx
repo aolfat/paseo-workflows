@@ -17,6 +17,13 @@ export function SessionCheckpoint({ checkpoint, colors, inputStyle, disabled, an
   const schema = checkpoint.inputSchema;
   const fields = inputFields({ inputSchema: schema });
   const { inputs, missing, error } = readInputFields(fields, draft, Boolean(schema));
+  const progress = checkpoint.approval;
+  if (progress) return <>
+    <Text style={{ color: colors.foreground }}>{checkpoint.message}</Text>
+    <Text style={{ color: colors.foregroundMuted }}>
+      {progress.approved.length} of {progress.required.length} approved
+    </Text>
+  </>;
   return <>
     <Text style={{ color: colors.foreground }}>{checkpoint.message}</Text>
     {schema ? fields.length > 0 && <InputFrame schema={schema} colors={colors} draft={draft}

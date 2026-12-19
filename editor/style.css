@@ -275,3 +275,24 @@ select { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .canvas-status { bottom: 10px; right: 12px; }
   .graph-tools { padding: 12px; }
 }
+
+.people-picker { display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.people-picker summary { font-size: 12px; color: var(--accent); }
+.people-picker details .field { margin: 10px 0 6px; }
+.people-picker textarea { min-height: 55px; }
+.people-results, .people-selected { max-height: 210px; overflow: auto; overscroll-behavior: contain; }
+.people-results { border: 1px solid #425062; border-radius: 8px; background: var(--input); padding: 3px; }
+.people-results button, .people-selected > div {
+  display: flex; align-items: center; gap: 9px; text-align: left; border: none; border-radius: 6px;
+  background: transparent; width: 100%; padding: 7px; font-size: 12px; font-weight: 600;
+}
+.people-results button:hover, .people-results [aria-selected="true"] { background: #293e3d; }
+.people-results .help { padding: 5px; }
+.people-selected > div { padding: 5px 0; }
+.people-selected button { flex: none; min-height: 26px; }
+.person-avatar {
+  display: grid; place-items: center; flex: none; width: 30px; height: 30px; border-radius: 50%;
+  background: #273e3e; color: var(--accent); font-weight: 650; object-fit: cover;
+}
+.person-name { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.person-name small { display: block; font-size: 11px; font-weight: 450; color: var(--muted); margin-top: 2px; }

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ApproversField } from "./approvers";
 import { defaultConcurrency, defaultRetryMessage, editableKinds, fieldName, maxLoopItems, retryLimit, routes, stepTypes, type CheckpointStep, type ResultStep, type Step, type StepKind, type Workflow } from "../shared/workflow";
 import { inputFields } from "../shared/inputs";
 import type { SchemaDraft } from "./edit-history";
@@ -134,6 +135,7 @@ export function Inspector({ workflow, step, update, connect, add, newId, remove,
       {step.kind === "checkpoint" && <>
         <label className="field">What needs a decision?<textarea rows={5} value={step.message}
           maxLength={4000} onChange={(event) => update({ ...step, message: event.target.value }, event.currentTarget)} /></label>
+        <ApproversField key={`approvers-${step.id}`} step={step} update={update} />
         <StepSchemaEditor key={step.id} step={step} draft={stepSchemaDraft} edit={editStepSchema} />
         {step.inputSchema && <p className="help">Reference an answer as { `{{step.${step.id}.name}}` }.</p>}
       </>}

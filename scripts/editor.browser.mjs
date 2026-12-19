@@ -922,3 +922,81 @@ test("configures a parallel For each step and shows each item's child agent duri
   await tasks.getByText("running · attempt 2").waitFor();
   assert.deepEqual(errors, []);
 });
+
+test("sets the people a checkpoint asks in Slack", { timeout: 15000 }, async (t) => {
+  const workflow = createWorkflow("slack-approvers", "Slack approvers");
+  workflow.steps.find(({ kind }) => kind === "decision").outcomes[0].target = "consent";
+  workflow.steps.push({
+    ...stepTypes.checkpoint.create({ id: "consent", title: "Approve release", position: { x: 900, y: 0 } }),
+    message: "Release it?", approved: "end", declined: "end",
+  });
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.route("https://workflow.test/", (route) => route.fulfill({ contentType: "text/html", body: `
+    <iframe id="builder" src="/editor" style="width:100%;height:900px"></iframe>
+    <script>
+      window.addEventListener("message", ({ data, source }) => {
+        if (data.type === "workflow.ready") source.postMessage({ type: "workflow.load", workflow: ${JSON.stringify(workflow)} }, "*");
+        if (data.type === "approvers.search") {
+          const people = [
+            { name: "Ada Example", email: "ada@example.com", avatar: "https://avatars.slack-edge.com/ada.png" },
+            { name: "Bob Example", email: "bob@example.com" },
+          ];
+          const chosen = (person) => data.selected.includes(person.email);
+          source.postMessage({ type: "approvers.result", requestId: data.requestId,
+            error: data.query === "offline",
+            result: { matches: people.filter(p => !chosen(p) && p.name.toLowerCase().includes(data.query)),
+              selected: people.filter(chosen), more: false } }, "*");
+        }
+        if (data.type === "workflow.save") {
+          window.saved = data.workflow;
+          source.postMessage({ type: "workflow.saved", ok: true }, "*");
+        }
+      });
+    </script>
+  ` }));
+  await page.route("https://workflow.test/editor", (route) => route.fulfill({
+    contentType: "text/html", body: readFileSync(new URL("../preview/index.html", import.meta.url), "utf8"),
+  }));
+  await page.goto("https://workflow.test/");
+  const frame = page.frameLocator("#builder");
+  await frame.getByTestId("rf__node-consent").locator(".step-card").click();
+  await page.route("https://avatars.slack-edge.com/**", (route) => route.abort());
+  const search = frame.getByRole("combobox", { name: "Ask in Slack" });
+  await search.fill("ada");
+  const suggestion = frame.getByRole("option", { name: /Ada Example/ });
+  await suggestion.waitFor({ timeout: 2500 });
+  await suggestion.locator("span.person-avatar").waitFor();
+  assert.equal(await suggestion.locator("span.person-avatar").innerText(), "A");
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await frame.getByRole("button", { name: "Remove ada@example.com" }).waitFor();
+  await search.fill("bob");
+  await frame.getByRole("option", { name: /Bob Example/ }).click();
+  await frame.getByRole("button", { name: "Remove ada@example.com" }).click();
+  await search.fill("offline");
+  await frame.getByText(/People search is unavailable/).waitFor();
+  await frame.getByText("Enter emails manually", { exact: true }).click();
+  const approvers = frame.getByRole("textbox", { name: "Approver emails" });
+  assert.equal(await approvers.inputValue(), "bob@example.com");
+  await approvers.fill("ada@example.com, not-an-email, bob@example.com,");
+  assert.equal(await approvers.inputValue(), "ada@example.com, not-an-email, bob@example.com,");
+  await frame.getByRole("checkbox", { name: "Require everyone" }).check();
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await frame.getByRole("alert").filter({ hasText: /valid email/i }).first().waitFor({ timeout: 1500 });
+  assert.equal(await page.evaluate(() => window.saved), undefined);
+  await approvers.fill(Array.from({ length: 11 }, (_, i) => "person" + i + "@example.com").join(", "));
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved?.steps.find(({ id }) => id === "consent").approvers.length === 11);
+  await approvers.fill("ada@example.com, bob@example.com,");
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved?.steps.find(({ id }) => id === "consent").approvers.length === 2);
+  assert.deepEqual(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").approvers),
+    ["ada@example.com", "bob@example.com"]);
+  assert.equal(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").requireEveryone), true);
+  await approvers.fill("");
+  await frame.getByRole("button", { name: "Save workflow" }).click();
+  await page.waitForFunction(() => window.saved.steps.find(({ id }) => id === "consent").approvers === undefined);
+  assert.equal(await page.evaluate(() => window.saved.steps.find(({ id }) => id === "consent").requireEveryone), undefined);
+});

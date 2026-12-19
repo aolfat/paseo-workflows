@@ -3,9 +3,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listPendingRuns, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, searchApprovers, startWorkflow, stopRun, verifyCredentials } from "./shared/contracts";
 import { arrangeWorkflow, preflight, workflowDiagram } from "./shared/authoring";
-import { canRetryDecision, pendingRunAction, pendingRunsInput, runSummarySchema } from "./shared/run";
+import { canRetryDecision, pendingRunAction, pendingRunsInput, runSummarySchema, type ApprovalReceipt } from "./shared/run";
 import { credentialSettings, workflowSettings } from "./shared/settings";
 import { draftWorkflowSchema, exampleWorkflow, routes, workflowLayoutSchema, type Workflow } from "./shared/workflow";
 import { requestHandoff, listSharedRuns, resumeRun } from "./shared/contracts";
@@ -16,6 +16,9 @@ import { scrub } from "./server/evidence";
 import { validateWorkflowSchemas } from "./server/inputs";
 import { Runner, type AgentPort } from "./server/runner";
 import { simulate, simulationSchema } from "./server/simulate";
+import { evaluateVote } from "./server/approval-policy";
+import { ApprovalService } from "./server/approvals";
+import { SlackChannel, slackTokens } from "./server/slack";
 import { Store } from "./server/store";
 
 type Paseo = PluginHandlerContext["paseo"];
@@ -99,7 +102,24 @@ export default function contribute(server: PluginServerContext) {
     if (run?.shared) await store.sync(run).catch((error) => console.error("[workflows] Could not save shared progress.", error));
   }
   const judge = openai(loadCredentials);
+  // Notification replies arrive outside the Paseo request that started the run.
+  let latestPaseo: Paseo | undefined;
+  const slack = new SlackChannel({
+    api: process.env.WORKFLOWS_SLACK_API_URL,
+    async tokens() {
+      const state = await credentials.read();
+      return slackTokens([
+        process.env.WORKFLOWS_OPENAI_ENV_FILE, state.status === "ready" ? state.values.envFile : undefined, join(process.env.WORKFLOWS_STATE_DIR || join(home, "workflows"), "slack.env"),
+      ]);
+    },
+  });
+  const approvals = new ApprovalService(store, slack, async ({ source, approver, ...reply }) => {
+    if (!latestPaseo) throw new Error("Open Paseo on the machine running this workflow, then answer again.");
+    await answer({ ...reply, response: "" }, latestPaseo, source, approver);
+  });
   const runner = new Runner(store, judge);
+  runner.onSaved = (run) => approvals.observe(run);
+  approvals.start(store.currentRuns());
   let seeded: Promise<unknown> | undefined;
 
   async function ensureSeeded() {
@@ -144,7 +164,20 @@ export default function contribute(server: PluginServerContext) {
     return { runs: runs.slice(0, 25), total: runs.length };
   }
 
+  async function answer(input: z.output<typeof answerCheckpoint.input>, paseo: Paseo, source: ApprovalReceipt["source"], approver?: string) {
+    const run = runner.get(input.agentId);
+    if (run?.id !== input.runId || run.status !== "awaiting-input" || run.checkpoint?.id !== input.checkpointId) {
+      throw new Error("This checkpoint is no longer waiting for an answer.");
+    }
+    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
+    if (step?.kind !== "checkpoint") throw new Error("The checkpoint step is unavailable.");
+    const vote = evaluateVote(step, run.checkpoint, { choice: input.choice, source, approver });
+    if (vote.status === "resolved" && reachesDecision(run.workflow, step[input.choice])) await loadCredentials();
+    return summarize(await runner.answerCheckpoint(input, agentPort(paseo, input.agentId), source, approver));
+  }
+
   async function start(options: z.output<typeof startWorkflow.input>, paseo: Paseo) {
+    latestPaseo = paseo;
     await ensureSeeded();
     const definition = await store.forStart(options.workflowId, options.revision);
     // A run needs the judge only when it can reach a Decision before its next checkpoint.
@@ -154,6 +187,7 @@ export default function contribute(server: PluginServerContext) {
   }
 
   server.handle(verifyCredentials, ({ envFile }) => verifyOpenAIFile(envFile));
+  server.handle(searchApprovers, (input) => slack.search(input));
   server.handle(listWorkflows, definitions);
   server.handle(saveWorkflow, async ({ workflow, previous }) => {
     await ensureSeeded();
@@ -183,11 +217,15 @@ export default function contribute(server: PluginServerContext) {
     if (restored.visibility === "shared") await backend?.flush();
     return { ...restored, revision: savedRevision };
   });
-  server.handle(getRun, ({ agentId }) => {
+  server.handle(getRun, ({ agentId }, { paseo }) => {
+    latestPaseo = paseo;
     const run = runner.get(agentId);
     return run ? summarize(run) : null;
   });
-  server.handle(listPendingRuns, listPending);
+  server.handle(listPendingRuns, (input, { paseo }) => {
+    latestPaseo = paseo;
+    return listPending(input);
+  });
   server.handle(listRunHistory, ({ workflowId, cursor }) => store.history(workflowId, cursor));
   server.handle(getRunLog, ({ workflowId, agentId, runId }) => store.historyLog(workflowId, agentId, runId));
   server.handle(reviewDecision, async ({ workflowId, agentId, runId, eventId, prompt }) => {
@@ -209,19 +247,12 @@ export default function contribute(server: PluginServerContext) {
     return store.listShared(workflowId);
   });
   server.handle(resumeRun, async (input, { paseo }) => {
+    latestPaseo = paseo;
     await ready;
     return summarize(await runner.resume(input, agentPort(paseo, input.agentId)));
   });
   server.handle(startWorkflow, (options, { paseo }) => start(options, paseo));
-  server.handle(answerCheckpoint, async (input, { paseo }) => {
-    const run = runner.get(input.agentId);
-    if (run?.id !== input.runId || run.status !== "awaiting-input" || run.checkpoint?.id !== input.checkpointId) {
-      throw new Error("This checkpoint is no longer waiting for an answer.");
-    }
-    const step = run.workflow.steps.find(({ id }) => id === run.stepId);
-    if (step?.kind === "checkpoint" && reachesDecision(run.workflow, step[input.choice])) await loadCredentials();
-    return summarize(await runner.answerCheckpoint(input, agentPort(paseo, input.agentId), "paseo-client"));
-  });
+  server.handle(answerCheckpoint, (input, { paseo }) => answer(input, paseo, "paseo-client"));
   server.handle(retryWorkflowDecision, async (input, { paseo }) =>
     summarize(await runner.retryDecision(input, agentPort(paseo, input.agentId))));
   server.handle(stopRun, async ({ agentId, id }, { paseo }) => {
@@ -261,7 +292,7 @@ export default function contribute(server: PluginServerContext) {
   });
   const create = defineAgentTool({
     name: "workflows_create",
-    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}. To repeat steps for every item in a list, add a foreach step: set items to a list reference such as input.services or step.id.name, route each to the first repeated step, route the last repeated step back to the foreach step, and reference the current item as {{step.id.item}}. Set parallel to true to give each item its own child agent: route each to one delegate step that routes back to the foreach step, set concurrency from 1 to 20, and read {{step.id.results}} afterwards.",
+    description: "Save a new Paseo workflow for review. Use this when the user asks to turn a conversation or walkthrough into a reusable workflow. Capture the agreed actions in self-contained steps, preserve their order, and include the checks and branches the user described. Use a new ID, one Start, and one End. For typed run inputs, declare an OpenAPI 3.1 object inputSchema and reference values as {{input.name}}. For validated Agent and Delegate results, declare an object outputSchema on the step and reference its properties as {{step.id.name}}. To repeat steps for every item in a list, add a foreach step: set items to a list reference such as input.services or step.id.name, route each to the first repeated step, route the last repeated step back to the foreach step, and reference the current item as {{step.id.item}}. Set parallel to true to give each item its own child agent: route each to one delegate step that routes back to the foreach step, set concurrency from 1 to 20, and read {{step.id.results}} afterwards. Set approvers to email addresses for checkpoint notifications. Set requireEveryone to true to wait for each person to approve.",
     input: z.object({ workflow: draftWorkflowSchema, layout: workflowLayoutSchema.optional() }),
     async execute({ workflow, layout }) {
       await ensureSeeded();
@@ -379,6 +410,7 @@ export default function contribute(server: PluginServerContext) {
       await syncAgent(agent.id);
     }),
     server.addHook("agent.turn.after", async ({ agent, turnId, outcome }, { paseo }) => {
+      latestPaseo = paseo;
       const port = agentPort(paseo, agent.id);
       if (agent.parentAgentId) {
         await runner.delegateEnded(agent.parentAgentId, agent.id, turnId, outcome.kind, port, agentPort(paseo, agent.parentAgentId));
@@ -403,6 +435,7 @@ export default function contribute(server: PluginServerContext) {
   ];
   return () => {
     runner.close();
+    approvals.close();
     remove.forEach((callback) => callback());
     store.close();
     store.drain().then(() => backend?.close()).catch((error: unknown) => console.error("[workflows] Could not close the Redis workflow store.", error));

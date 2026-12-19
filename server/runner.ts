@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { canRetryDecision, isRunning, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
+import { canRetryDecision, isRunning, providerNames, type ApprovalReceipt, type checkpointReplySchema, type retryDecisionSchema, type DelegatedTask, type RunEvent, type RunOptions, type StoredRun } from "../shared/run.ts";
 import { preflight, renderText } from "../shared/authoring.ts";
 import { inputText } from "../shared/inputs.ts";
 import { defaultConcurrency, defaultRetryMessage, delegateKey, delegateStepId, loopBody, maxLoopItems, retryLimit, waitsForTurnOnEntry, type ForeachStep, type InputValue, type Step, type Workflow } from "../shared/workflow.ts";
 import { belongsToPrompt, evidence, historyInputValue, historyRedactor, historyValues, initialObjective, scrub, userInstructions, type Turn } from "./evidence.ts";
+import { evaluateVote, openCheckpoint } from "./approval-policy.ts";
 import { validateCheckpointInputs, validateInputs, validateStepSchemas } from "./inputs.ts";
 import { readOutputs, withOutputs } from "./outputs.ts";
 import type { Judge } from "./openai.ts";
@@ -28,6 +29,7 @@ type RunStore = Pick<Store, "get" | "put" | "archive"> & Partial<Pick<WorkspaceS
 const maxLoopIterations = 500;
 
 export class Runner {
+  onSaved?: (run: StoredRun) => void;
   private readonly shutdown = new AbortController();
   private readonly underway = new Map<string, AbortController>();
   private readonly store: RunStore;
@@ -214,7 +216,7 @@ export class Runner {
     return this.get(run.agentId) ?? run;
   }
 
-  async answerCheckpoint(reply: z.output<typeof checkpointReplySchema>, agent: AgentPort, source: ApprovalReceipt["source"]) {
+  async answerCheckpoint(reply: z.output<typeof checkpointReplySchema>, agent: AgentPort, source: ApprovalReceipt["source"], approver?: string) {
     const { agentId, runId, checkpointId, choice, response } = reply;
     const pending = () => {
       const run = this.get(agentId);
@@ -230,16 +232,33 @@ export class Runner {
     const run = pending();
     const step = run.workflow.steps.find(({ id }) => id === run.stepId);
     if (step?.kind !== "checkpoint") throw new Error("The checkpoint step is unavailable.");
+    const checkpoint = run.checkpoint!;
+    const vote = evaluateVote(step, checkpoint, { source, approver, choice });
+    if (vote.status === "duplicate") return run;
+    const receipt: ApprovalReceipt = {
+      source, approver, approvedBy: vote.approvedBy, runId, stepId: step.id, checkpointId, choice, scope: checkpoint.message, response,
+    };
+    const redact = redactForRun(run);
+    const event = { checkpoint: {
+      choice, response: redact(response), receipt: { ...receipt, scope: redact(receipt.scope), response: redact(response) },
+    } };
+    const verb = choice === "approved" ? "approved" : "declined";
+    const message = source === "paseo-client" || source === "simulation"
+      ? `User ${verb} the checkpoint.`
+      : `${approver} ${verb} the checkpoint in ${providerNames[source]}.`;
+    if (vote.status === "pending") {
+      checkpoint.approval = { required: vote.required, approved: vote.approvedBy };
+      await this.save(run, `${message} ${vote.approvedBy.length} of ${vote.required.length} approved.`, event);
+      return run;
+    }
+
     run.results[step.id] = { ...validateCheckpointInputs(step, reply.inputs), choice, response };
-    const receipt: ApprovalReceipt = { source, runId, stepId: step.id, checkpointId, choice, scope: run.checkpoint!.message, response };
     run.approvalReceipts[step.id] = receipt;
     run.checkpoint = null;
     if (run.shared) run.shared.cursor = step[choice];
     run.status = "judging";
-    const redact = redactForRun(run);
-    this.save(run, choice === "approved" ? "User approved the checkpoint." : "User declined the checkpoint.", {
-      checkpoint: { choice, response: redact(response), receipt: { ...receipt, scope: redact(receipt.scope), response: redact(response) } },
-      nextStepId: step[choice] ?? undefined, outputs: historyValues(run.results[step.id], redact),
+    this.save(run, message, {
+      ...event, nextStepId: step[choice] ?? undefined, outputs: historyValues(run.results[step.id], redact),
     });
     await this.advance(run, step[choice], agent);
     return this.get(agentId) ?? run;
@@ -585,9 +604,9 @@ export class Runner {
           case "checkpoint": {
             if (run.shared) run.shared.evidence = undefined;
             const rendered = renderPrompt(run, step.message);
-            run.checkpoint = { id: randomUUID(), message: rendered.text, inputSchema: step.inputSchema };
+            run.checkpoint = openCheckpoint(step, rendered.text);
             run.status = "awaiting-input";
-            this.save(run, "Waiting for your decision.", rendered.record);
+            this.save(run, step.requireEveryone ? "Waiting for everyone to approve." : "Waiting for your decision.", rendered.record);
             return;
           }
           case "foreach": {
@@ -888,7 +907,20 @@ export class Runner {
       stepId: run.stepId, turnId: run.turnId ?? undefined, messageId: run.messageId ?? undefined,
       ...details,
     });
-    this.store.put(run);
+    return this.afterSave(run, this.store.put(run));
+  }
+
+  /** Observe a committed snapshot without replacing the runner's storage interface. */
+  private afterSave(run: StoredRun, write: void | Promise<void>) {
+    if (!this.onSaved) return write;
+    if (!write) {
+      this.onSaved?.(run);
+      return;
+    }
+    const snapshot = structuredClone(run);
+    void write.then(() => this.onSaved?.(snapshot)).catch((error) =>
+      console.error("[workflows] Could not observe a saved transition.", error));
+    return write;
   }
 }
 

@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+const approverEmail = z.email().max(254);
 const position = z.object({ x: z.number(), y: z.number() });
 const node = z.object({
   id: z.string().uuid().or(z.string().regex(/^[a-z][a-z0-9-]{0,63}$/)),
@@ -42,7 +43,10 @@ const variants = [
     kind: z.literal("retry"), next, maxRetries: retries.nullable(),
     corrections: z.boolean(), message: z.string().max(20000), exhausted: next.optional(),
   }),
-  node.extend({ kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional() }),
+  node.extend({
+    kind: z.literal("checkpoint"), message: z.string().max(4000), approved: next, declined: next, inputSchema: inputSchema.optional(),
+    approvers: z.array(approverEmail).optional(), requireEveryone: z.boolean().optional(),
+  }),
   node.extend({
     kind: z.literal("foreach"), items: z.string().max(120), each: next, next,
     parallel: z.boolean().optional(), concurrency: z.number().int().min(1).max(20).optional(),
@@ -138,6 +142,18 @@ export function loopFields(step: ForeachStep) {
   return step.parallel ? ["item", "index", "total", "results", "completed", "failed"] : ["item", "index", "total"];
 }
 export const maxLoopItems = 100;
+/** Keep invalid entries in the draft so saving cannot silently omit an approver. */
+export function approverEmails(text: string) {
+  return text.split(/[\s,;]+/).filter(Boolean);
+}
+
+export function approvalError(step: CheckpointStep) {
+  const emails = step.approvers ?? [];
+  if (emails.some((email) => !approverEmail.safeParse(email).success)) return "Enter a valid email address for each approver.";
+  if (new Set(emails.map((email) => email.toLowerCase())).size !== emails.length) return "Enter each approver only once.";
+  if (step.requireEveryone && !emails.length) return "List at least one approver to require everyone.";
+  if (step.requireEveryone && step.inputSchema) return "Turn off Require everyone before collecting extra fields.";
+}
 
 export function createWorkflow(id: string, title: string): Workflow {
   return {

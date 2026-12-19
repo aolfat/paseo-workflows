@@ -202,13 +202,17 @@ export function RunPanel({ workflow, saved, preferredAgent, close, onRun }: {
           </button> {task.status}{elapsed}{task.attempt > 1 ? ` · attempt ${task.attempt}` : ""}</li>;
         })}
       </ul>}
-      {active.status === "awaiting-input" && active.checkpoint &&
-        <CheckpointPrompt key={active.checkpoint.id} prompt={active.checkpoint.message} schema={active.checkpoint.inputSchema}
+      {active.status === "awaiting-input" && active.checkpoint && (active.checkpoint.approval
+        ? <div className="route">
+          <div className="step-message">{active.checkpoint.message}</div>
+          <p role="status">{active.checkpoint.approval.approved.length} of {active.checkpoint.approval.required.length} approved</p>
+        </div>
+        : <CheckpointPrompt key={active.checkpoint.id} prompt={active.checkpoint.message} schema={active.checkpoint.inputSchema}
           disabled={working} answer={(choice, response, inputs) => {
           setWorking(true);
           setError("");
           send({ type: "run.checkpoint", agentId, runId: active.id, checkpointId: active.checkpoint?.id, choice, response, inputs });
-        }} />}
+        }} />)}
       {active.decisionRetry && <button type="button" className="button" disabled={working} onClick={() => {
         setWorking(true);
         setError("");

@@ -28,8 +28,11 @@ const judgmentSchema = z.object({ decision: decisionSnapshot, evidence: z.string
 const pendingDecisionSchema = judgmentSchema.extend({ stepId: z.string(), turnId: z.string() });
 const decisionTarget = pendingDecisionSchema.pick({ stepId: true, turnId: true });
 export const retryDecisionSchema = runTargetSchema.extend(decisionTarget.shape);
+const notificationProvider = z.enum(["slack"]);
 const approvalReceiptSchema = z.object({
-  source: z.enum(["paseo-client", "simulation"]),
+  source: z.union([z.enum(["paseo-client", "simulation"]), notificationProvider]),
+  approver: z.string().optional(),
+  approvedBy: z.array(z.string()).optional(),
   runId: z.string(),
   stepId: z.string(),
   checkpointId: z.string().uuid(),
@@ -75,6 +78,37 @@ export const runEventSchema = z.object({
   judgment: judgmentSchema.optional(),
   checkpoint: z.object({ choice: checkpointChoice, response: z.string(), receipt: approvalReceiptSchema.optional() }).optional(),
 });
+const approvalProgress = z.object({
+  required: z.array(z.string()).min(1),
+  approved: z.array(z.string()),
+});
+const deliverySchema = z.object({
+  approver: z.string(),
+  provider: notificationProvider,
+  address: z.record(z.string(), z.string()),
+});
+export type ApprovalDelivery = z.output<typeof deliverySchema>;
+/** Human-readable names for notification sources in the run history. */
+export const providerNames: Record<ApprovalDelivery["provider"], string> = { slack: "Slack" };
+const checkpointStateSchema = z.object({
+  id: z.string().uuid(),
+  message: z.string(),
+  inputSchema: inputSchema.optional(),
+  approval: approvalProgress.optional(),
+});
+// Convert pending checkpoints written before notification delivery was separated from voting.
+const storedCheckpointSchema = checkpointStateSchema.extend({
+  deliveries: z.array(deliverySchema).optional(),
+  slackApproval: approvalProgress.optional(),
+  slackMessages: z.array(z.object({ approver: z.string(), channel: z.string(), ts: z.string() })).optional(),
+}).transform(({ slackApproval, slackMessages, ...checkpoint }) => {
+  if (slackApproval) checkpoint.approval ??= slackApproval;
+  if (slackMessages) checkpoint.deliveries ??= slackMessages.map(({ approver, channel, ts }) => ({
+    approver, provider: "slack", address: { channel, ts },
+  }));
+  return checkpoint;
+});
+
 export const runSummarySchema = z.object({
   handoff: z.enum(["available", "requested", "released", "pausing"]).optional(),
   id: z.string(),
@@ -85,7 +119,7 @@ export const runSummarySchema = z.object({
   status: runStatusSchema,
   retries: z.record(z.string(), z.number().int().nonnegative()),
   events: z.array(runEventSchema),
-  checkpoint: z.object({ id: z.string().uuid(), message: z.string(), inputSchema: inputSchema.optional() }).nullable().optional(),
+  checkpoint: checkpointStateSchema.nullable().optional(),
   decisionRetry: decisionTarget.optional(),
   delegates: z.record(z.string(), delegateSchema.omit({ messageId: true, outputs: true, validationError: true })).default({}),
 });
@@ -110,6 +144,7 @@ export const resumeInput = z.object({
 });
 
 export const storedRunSchema = runSummarySchema.extend({
+  checkpoint: storedCheckpointSchema.nullable().optional(),
   agentTitle: z.string().optional(),
   workflow: workflowSchema,
   objective: z.string(),

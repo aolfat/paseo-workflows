@@ -2,7 +2,7 @@ import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "@xyflow/react/dist/style.css";
 import "./style.css";
-import { createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type CheckpointStep, type ResultStep, type Step, type Workflow } from "../shared/workflow";
+import { approvalError, createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type CheckpointStep, type ResultStep, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
 import { arrangeWorkflow } from "../shared/authoring";
 import { HistoryPanel } from "./history-panel";
@@ -190,6 +190,14 @@ function App() {
     if (schemaError) {
       setNotice(schemaError);
       return;
+    }
+    for (const step of workflow.steps) {
+      if (step.kind !== "checkpoint") continue;
+      const error = approvalError(step);
+      if (error) {
+        setNotice(`"${step.title}" · ${error}`);
+        return;
+      }
     }
     const result = workflowSchema.safeParse(workflow);
     if (!result.success || !workflow.title.trim()) {

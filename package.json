@@ -23,7 +23,8 @@
     "peer": "node scripts/peer.mjs",
     "test:live": "node --test scripts/openai.live.mjs",
     "test:paseo": "npm run build && node --test --test-force-exit scripts/paseo.live.mjs",
-    "test:foreach": "npm run build && node --test --test-force-exit scripts/foreach.live.mjs"
+    "test:foreach": "npm run build && node --test --test-force-exit scripts/foreach.live.mjs",
+    "test:slack": "npm run build && node --test --test-force-exit scripts/slack.live.mjs"
   },
   "devDependencies": {
     "@getpaseo/plugin": "0.20.3",
@@ -38,6 +39,7 @@
     "react-dom": "19.1.0",
     "react-native": "0.81.5",
     "typescript": "^5.9.3",
+    "ws": "8.20.0",
     "zod": "4.4.3"
   },
   "type": "module",

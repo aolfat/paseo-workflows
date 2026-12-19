@@ -1,3 +1,6 @@
+import { ApprovalService } from "../server/approvals.ts";
+import { SlackChannel } from "../server/slack.ts";
+import { fakeSlack } from "./fake-slack.mjs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -592,4 +595,98 @@ test("two hosts saving from the same catalog cannot silently overwrite one anoth
   loser.store.saveDefinition({ ...workflow(), id: missing }, null);
   await loser.backend.flush();
   await until(() => winner.store.definitions(() => []).length === 2);
+});
+
+function connectSlack(t, host, api) {
+  const slack = new SlackChannel({
+    tokens: () => ({ app: "test-app", bot: "test-bot" }),
+    request: api.request, socket: api.socket,
+  });
+  const approvals = new ApprovalService(host.store, slack, ({ source, approver, ...reply }) =>
+    host.runner.answerCheckpoint({ ...reply, response: "" }, host.agent, source, approver));
+  host.runner.onSaved = (run) => approvals.observe(run);
+  approvals.start(host.store.currentRuns());
+  t.after(() => approvals.close());
+  return approvals;
+}
+
+test("Slack votes and original buttons survive a shared checkpoint handoff", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const api = fakeSlack();
+  const first = connectSlack(t, a, api);
+  const w = workflow();
+  const check = w.steps.find((step) => step.kind === "checkpoint");
+  check.approvers = ["ada@example.com", "bob@example.com"];
+  check.requireEveryone = true;
+  await a.start(w);
+  const waiting = await a.complete();
+  await first.idle();
+  await a.store.drain();
+  const [ada, bob] = api.named("chat.postMessage");
+  api.click(ada, "workflows_approve", "U-ADA");
+  await first.idle();
+  const voted = JSON.parse(await a.backend.snapshot(waiting.id));
+  assert.deepEqual(voted.checkpoint.approval.approved, ["ada@example.com"]);
+  assert.equal(voted.checkpoint.deliveries.length, 2);
+  assert.equal(a.messages.length, 1);
+  first.close();
+  a.runner.close();
+  a.store.close();
+
+  const second = connectSlack(t, b, api);
+  const moved = await b.resume(voted);
+  await second.idle();
+  assert.equal(moved.checkpoint.id, waiting.checkpoint.id);
+  assert.equal(api.named("chat.postMessage").length, 2);
+  await assert.rejects(b.approve(moved), /each listed approver/i);
+  api.click(ada, "workflows_approve", "U-ADA");
+  api.click(bob, "workflows_approve", "U-MALLORY");
+  await second.idle();
+  assert.equal(b.messages.length, 0);
+  assert.deepEqual(b.runner.get("b").checkpoint.approval.approved, ["ada@example.com"]);
+  assert.match(api.named("chat.postMessage").at(-1).args.text, /not an approver/);
+  api.click(bob, "workflows_approve", "U-BOB");
+  api.click(bob, "workflows_approve", "U-BOB");
+  await second.idle();
+  assert.equal(api.named("chat.postMessage").length, 3, "a duplicate click must not send a spurious rejection");
+  assert.equal(b.messages.length, 1);
+  assert.match(b.messages[0].text, /Report on Four ships/);
+  const saved = JSON.parse(await b.backend.snapshot(waiting.id));
+  assert.equal(saved.agentId, "b");
+  assert.deepEqual(saved.approvalReceipts.check.approvedBy, check.approvers);
+  assert.equal(saved.approvalReceipts.check.source, "slack");
+  assert.equal((await b.complete("Written.")).status, "completed");
+});
+
+test("a stale Slack listener cannot close a moved checkpoint or apply its decline", async (t) => {
+  const prefix = isolatedPrefix(t);
+  const a = await host(t, prefix, "a");
+  const b = await host(t, prefix, "b");
+  const oldApi = fakeSlack();
+  const newApi = fakeSlack();
+  const first = connectSlack(t, a, oldApi);
+  const second = connectSlack(t, b, newApi);
+  const w = workflow();
+  w.steps.find((step) => step.kind === "checkpoint").approvers = ["ada@example.com"];
+  await a.start(w);
+  await a.complete();
+  await first.idle();
+  const [request] = oldApi.named("chat.postMessage");
+  const moved = await b.resume(a.runner.get("a"));
+  await second.idle();
+  await until(() => !a.runner.get("a"));
+  oldApi.click(request, "workflows_decline", "U-ADA");
+  await first.idle();
+  assert.equal(oldApi.named("chat.update").length, 0);
+  assert.equal(b.runner.get("b").checkpoint.id, moved.checkpoint.id);
+  assert.equal(newApi.named("chat.postMessage").length, 0);
+  newApi.click(request, "workflows_decline", "U-ADA");
+  await second.idle();
+  const done = b.runner.get("b");
+  assert.equal(done.status, "completed");
+  assert.equal(done.approvalReceipts.check.choice, "declined");
+  assert.equal(done.approvalReceipts.check.approver, "ada@example.com");
+  assert.equal(b.messages.length, 0);
 });

@@ -4,11 +4,12 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Text, View } from "react-native";
 import { z } from "zod";
-import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, startWorkflow, stopRun } from "../shared/contracts";
+import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, searchApprovers, startWorkflow, stopRun } from "../shared/contracts";
 import { agentLocation, runOptionsSchema, type RunAgent } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
 import { requestHandoff, listSharedRuns, resumeRun } from "../shared/contracts";
 import { editorHtml } from "./editor.generated";
+import { avatarOrigins } from "../shared/people";
 
 export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
 const incoming = z.discriminatedUnion("type", [
@@ -19,6 +20,7 @@ const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("versions.list") }),
   getWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.get") }),
   restoreWorkflowVersion.input.omit({ workflowId: true }).extend({ type: z.literal("versions.restore") }),
+  searchApprovers.input.extend({ type: z.literal("approvers.search"), requestId: z.string().uuid() }),
   z.object({ type: z.literal("run.agents") }),
   z.object({ type: z.literal("run.shared") }),
   requestHandoff.input.extend({ type: z.literal("run.handoff") }),
@@ -64,6 +66,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   const frame = useRef<HtmlFrameHandle>(null);
   const client = usePaseo();
   const queryClient = useQueryClient();
+  const search = useRpc(searchApprovers);
   const save = useRpc(saveWorkflow);
   const remove = useRpc(deleteWorkflow);
   const listVersions = useRpc(listWorkflowVersions);
@@ -93,11 +96,22 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   return <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
     {error !== "" && <Text accessibilityRole="alert" style={{ padding: 12, color: theme.colors.foreground }}>{error}</Text>}
     <HtmlFrame
+      csp={{ resourceDomains: avatarOrigins }}
       ref={frame} fill html={editorHtml} testID={`workflows-builder-${initial.workflow.id}`}
       onError={({ message }) => setError(message)}
       onMessage={async (value) => {
         const { data } = incoming.safeParse(value);
         if (!data) return;
+        if (data.type === "approvers.search") {
+          const reply = { type: "approvers.result", requestId: data.requestId };
+          try {
+            const result = await search({ query: data.query, selected: data.selected });
+            frame.current?.postMessage({ ...reply, result });
+          } catch {
+            frame.current?.postMessage({ ...reply, error: true });
+          }
+          return;
+        }
         if (data.type === "run.openDelegate") {
           navigation?.openAgent({ agentId: data.agentId });
           return;

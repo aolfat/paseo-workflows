@@ -3,7 +3,11 @@ import { z } from "zod";
 import { handoffInput, resumeInput, sharedRunInfoSchema, checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
 import { versionNumber, workflowRevision, workflowVersionSchema, workflowVersionsSchema } from "./versions.ts";
+import { directoryInput, directoryResult } from "./people.ts";
 
+export const searchApprovers = defineRpc({
+  name: "approvals.search", input: directoryInput, output: directoryResult,
+});
 const agentInput = z.object({ agentId: z.string().min(1).max(128) });
 export const verifyCredentials = defineRpc({
   name: "credentials.verify",

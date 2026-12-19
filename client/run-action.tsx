@@ -44,7 +44,11 @@ function RunAction({ host, theme, data }: Surface & { data: PendingRun }) {
   const queryClient = useQueryClient();
   const { agentId, runId } = data;
   const queryKey = ["workflow-session-run", host.id, agentId];
-  const run = useQuery({ queryKey, queryFn: () => get({ agentId }), staleTime: 0 });
+  const run = useQuery({
+    queryKey, queryFn: () => get({ agentId }), staleTime: 0,
+    refetchInterval: ({ state }) => data.action === "checkpoint" && state.data?.id === runId
+      && state.data.checkpoint?.id === data.checkpointId ? 1500 : false,
+  });
   const mutation = useMutation({
     mutationFn: (reply?: z.output<typeof checkpointReplySchema>) => {
       if (reply) return answer(reply);
