@@ -5,6 +5,7 @@ import "./style.css";
 import { approvalError, createWorkflow, editableKinds, exampleWorkflow, inputSchema, removeStep, setRoute, stepTypes, workflowSchema, type CheckpointStep, type ResultStep, type Step, type Workflow } from "../shared/workflow";
 import { Graph } from "./graph";
 import { arrangeWorkflow } from "../shared/authoring";
+import { LiveRuns } from "./live-runs";
 import { HistoryPanel } from "./history-panel";
 import { Inspector } from "./inspector";
 import { Preview } from "./preview";
@@ -17,6 +18,7 @@ const embedded = window.parent !== window;
 const storageKey = "paseo-workflows-preview";
 
 function App() {
+  const [live, setLive] = useState(false);
   const [history, dispatchEdit] = useReducer(editHistory, undefined, () => createEditHistory(loadStandalone()[0] ?? exampleWorkflow()));
   const { workflow, schemaDraft } = history.current;
   const [list, setList] = useState<Workflow[]>(loadStandalone);
@@ -43,6 +45,7 @@ function App() {
     if (!embedded) return;
     function receive(event: MessageEvent) {
       if (event.source !== window.parent) return;
+      if (event.data?.type === "workflow.live") setLive(true);
       if (event.data?.type === "workflow.load") {
         const parsed = workflowSchema.safeParse(event.data.workflow);
         if (parsed.success) {
@@ -305,6 +308,7 @@ function App() {
     setNotice("");
   }
 
+  if (live) return <LiveRuns />;
   if (deletion === "done") return <main className="builder" aria-label="Workflow builder">
     <div className="loading" role="status">Workflow deleted. Run history was kept.</div>
   </main>;

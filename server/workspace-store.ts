@@ -2,6 +2,8 @@ import { randomUUID } from "node:crypto";
 import { hasActiveDelegates, needsRecovery, isRunning, storedRunSchema, type SharedRunInfo, type StoredRun } from "../shared/run.ts";
 import type { Workflow } from "../shared/workflow.ts";
 import type { RedisBackend } from "./redis-store.ts";
+import type { LiveRunsResult } from "../shared/live-runs.ts";
+import { liveSummary } from "./live-runs.ts";
 import { Store } from "./store.ts";
 
 interface Binding {
@@ -47,7 +49,11 @@ export class WorkspaceStore {
   private readonly bindings = new Map<string, Binding>();
   private readonly heartbeat?: NodeJS.Timeout;
 
-  constructor(local: Store, redis?: RedisBackend) {
+  private readonly hostId: string;
+  private readonly terminal = new Map<string, string>();
+
+  constructor(local: Store, redis?: RedisBackend, hostId = redis?.hostId ?? "Local") {
+    this.hostId = hostId;
     this.local = local;
     this.redis = redis;
     if (redis) {
@@ -154,6 +160,7 @@ export class WorkspaceStore {
     if (!binding || binding.lost || binding.run.shared?.execution !== run.shared.execution) {
       throw new Error("This agent no longer owns the run.");
     }
+    run.shared.hostId = this.hostId;
     run.shared.revision = randomUUID();
     const snapshot = structuredClone(run);
     binding.run = snapshot;
@@ -197,12 +204,59 @@ export class WorkspaceStore {
     return { run, raw };
   }
 
-  async listShared(workflowId: string): Promise<SharedRunInfo[]> {
+  async listLive(selectedId?: string): Promise<LiveRunsResult> {
+    const redis = this.redis;
+    const result: LiveRunsResult = { redis: redis ? "offline" : "unconfigured", runs: [] };
+    const visible = (run: StoredRun) => isRunning(run.status) || run.status === "paused" || run.status === "error";
+    for (const run of this.local.currentRuns()) {
+      if (run.shared || this.bindings.has(run.agentId) || !visible(run)) continue;
+      result.runs.push(liveSummary(run, this.hostId, true, false, false));
+      if (run.id === selectedId) result.workflow = run.workflow;
+    }
+    if (redis?.liveReady) {
+      try {
+        await redis.retryRefreshes();
+        // Redis also holds permanent history. Skip unchanged terminal snapshots on subsequent polls.
+        const active: StoredRun[] = [];
+        const terminal = new Map<string, string>();
+        for (const [name, raw] of redis.sharedDocuments()) {
+          if (this.terminal.get(name) === raw) {
+            terminal.set(name, raw);
+            continue;
+          }
+          const run = sharedSnapshot(JSON.parse(raw));
+          if (!run.shared || name !== `shared-${run.id}.json` || run.workflow.visibility !== "shared") continue;
+          if (visible(run)) active.push(run);
+          else terminal.set(name, raw);
+        }
+        this.terminal.clear();
+        terminal.forEach((raw, name) => this.terminal.set(name, raw));
+        const owners = await redis.leaseOwners(active.map((run) => run.id));
+        if (!redis.liveReady) throw new Error("Disconnected");
+        result.redis = "connected";
+        active.forEach((run, i) => {
+          const binding = this.bindings.get(run.agentId);
+          const local = !!binding && !binding.lost && binding.run.id === run.id
+            && binding.run.shared?.revision === run.shared?.revision
+            && (owners[i] ? binding.token === owners[i] : !binding.owned);
+          result.runs.push(liveSummary(run, run.shared?.hostId, local, !!owners[i], resumable(run)));
+          if (run.id === selectedId) result.workflow = run.workflow;
+        });
+      } catch {
+        // Never infer an expired lease or enable takeover from a failed Redis read.
+        result.redis = "offline";
+      }
+    }
+    result.runs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id));
+    return result;
+  }
+
+  async listShared(workflowId: string, runId?: string): Promise<SharedRunInfo[]> {
     if (!this.redis?.available) throw new Error("Redis is unavailable.");
     await this.redis.retryRefreshes();
-    const runs = this.redis.list().filter((name) => name.startsWith("shared-"))
-      .map((name) => sharedSnapshot(this.redis!.read(name)))
-      .filter((run) => run.workflowId === workflowId && resumable(run));
+    const names = this.redis.list().filter((name) => runId ? name === `shared-${runId}.json` : name.startsWith("shared-"));
+    const runs = names.map((name) => sharedSnapshot(this.redis!.read(name)))
+      .filter((run) => (!runId || run.id === runId) && run.workflowId === workflowId && resumable(run));
     return Promise.all(runs.map(async (run) => ({
       runId: run.id, revision: run.shared!.revision, agentId: run.agentId, agentTitle: run.agentTitle,
       step: run.workflow.steps.find((step) => step.id === run.shared!.cursor)?.title || run.stepId,

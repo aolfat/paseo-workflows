@@ -7,13 +7,14 @@ import { z } from "zod";
 import { answerCheckpoint, deleteWorkflow, getRun, getRunLog, getWorkflowVersion, listRunHistory, listWorkflows, listWorkflowVersions, restoreWorkflowVersion, retryWorkflowDecision, reviewDecision, saveWorkflow, searchApprovers, startWorkflow, stopRun } from "../shared/contracts";
 import { agentLocation, runOptionsSchema, type RunAgent } from "../shared/run";
 import { createWorkflow, type Workflow, workflowSchema } from "../shared/workflow";
-import { requestHandoff, listSharedRuns, resumeRun } from "../shared/contracts";
+import { requestHandoff, listLiveRuns, listSharedRuns, resumeRun } from "../shared/contracts";
 import { editorHtml } from "./editor.generated";
 import { avatarOrigins } from "../shared/people";
 
 export const builderParams = z.object({ workflowId: z.string().optional(), agentId: z.string().optional() });
 const incoming = z.discriminatedUnion("type", [
   z.object({ type: z.literal("workflow.ready") }),
+  listLiveRuns.input.extend({ type: z.literal("live.list"), request: z.number().int() }),
   z.object({ type: z.literal("workflow.modified"), modified: z.boolean() }),
   z.object({ type: z.literal("workflow.save"), workflow: workflowSchema }),
   z.object({ type: z.literal("workflow.delete"), confirmed: z.literal(true) }),
@@ -56,7 +57,13 @@ export function Builder({ host, theme, navigation, params, workspaceId, tab }: P
     workflowId={params.workflowId} theme={theme} navigation={navigation} workspaceId={workspaceId} preferredAgent={params.agentId} tab={tab} />;
 }
 
-function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab }: {
+export function LiveRuns({ theme, navigation, workspaceId }: Pick<PluginScreenProps, "theme" | "navigation"> & { workspaceId?: string }) {
+  if (!HtmlFrame) return <Text style={{ color: theme.colors.foreground }}>Update Paseo to open Live Runs.</Text>;
+  return <Editor live definitions={[]} theme={theme} navigation={navigation} workspaceId={workspaceId} />;
+}
+
+function Editor({ definitions, workflowId, theme, navigation, workspaceId, preferredAgent, tab, live }: {
+  live?: boolean;
   definitions: (Workflow & { revision: string })[];
   workflowId?: string; workspaceId?: string; preferredAgent?: string;
   theme: PluginScreenProps["theme"];
@@ -75,6 +82,9 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
   const run = useRpc(startWorkflow);
   const lookup = useRpc(getRun);
   const listShared = useRpc(listSharedRuns);
+  const listLive = useRpc(listLiveRuns);
+  const liveRequest = useRef(0);
+  const focus = useRef<{ runId: string; workflowId: string } | null>(null);
   const resume = useRpc(resumeRun);
   const handoff = useRpc(requestHandoff);
   const stop = useRpc(stopRun);
@@ -97,7 +107,7 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
     {error !== "" && <Text accessibilityRole="alert" style={{ padding: 12, color: theme.colors.foreground }}>{error}</Text>}
     <HtmlFrame
       csp={{ resourceDomains: avatarOrigins }}
-      ref={frame} fill html={editorHtml} testID={`workflows-builder-${initial.workflow.id}`}
+      ref={frame} fill html={editorHtml} testID={live ? "workflows-live" : `workflows-builder-${initial.workflow.id}`}
       onError={({ message }) => setError(message)}
       onMessage={async (value) => {
         const { data } = incoming.safeParse(value);
@@ -112,6 +122,27 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
           }
           return;
         }
+        if (data.type === "live.list") {
+          if (!live) return;
+          const { request, runId } = data;
+          liveRequest.current = request;
+          const reply = { type: "live.result", request };
+          try {
+            const result = await listLive({ runId });
+            if (liveRequest.current !== request) return;
+            focus.current = runId && result.workflow
+              ? { runId, workflowId: result.workflow.id } : null;
+            frame.current?.postMessage({ ...reply, result });
+          } catch (failure) {
+            frame.current?.postMessage({ ...reply, error: errorText(failure) });
+          }
+          return;
+        }
+        if (live && data.type === "workflow.ready") {
+          frame.current?.postMessage({ type: "workflow.live" });
+          return;
+        }
+        if (live && (!data.type.startsWith("run.") || data.type === "run.start")) return;
         if (data.type === "run.openDelegate") {
           navigation?.openAgent({ agentId: data.agentId });
           return;
@@ -217,6 +248,11 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
           return;
         }
         try {
+          const selected = focus.current;
+          if (live && (!selected || ("runId" in data && data.runId !== selected.runId)
+              || (data.type === "run.stop" && data.id !== selected.runId))) {
+            throw new Error("This run is no longer selected. Refresh Live Runs.");
+          }
           if (data.type === "run.agents") {
             const result = await client.agents.list({ filter: { workspaceId, statuses: ["idle", "running"] }, page: { limit: 100 } });
             const agents = result.entries.map(({ agent, project }): RunAgent => ({
@@ -227,10 +263,13 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             return;
           }
           if (data.type === "run.shared" || data.type === "run.resume") {
-            if (baseline.current?.visibility !== "shared") throw new Error("Save a shared workflow first.");
-            const workflowId = baseline.current.id;
+            const workflowId = live ? selected?.workflowId : baseline.current?.visibility === "shared" ? baseline.current.id : undefined;
+            if (!workflowId) throw new Error("Open a shared workflow first.");
             if (data.type === "run.shared") {
-              frame.current?.postMessage({ type: "run.shared.list", runs: await listShared({ workflowId }) });
+              const runs = await listShared({ workflowId, runId: selected?.runId });
+              if (!live || focus.current?.runId === selected?.runId) {
+                frame.current?.postMessage({ type: "run.shared.list", runs });
+              }
             } else {
               const { agentId } = data;
               const result = await resume(resumeRun.input.parse({ ...data, workflowId }));
@@ -248,7 +287,9 @@ function Editor({ definitions, workflowId, theme, navigation, workspaceId, prefe
             : data.type === "run.checkpoint" ? await answer(answerCheckpoint.input.parse(data))
               : data.type === "run.retry-decision" ? await retry(retryWorkflowDecision.input.parse(data))
               : await stop({ agentId: data.agentId, id: data.id });
-          frame.current?.postMessage({ type: "run.result", agentId: data.agentId, run: result, action: data.type !== "run.get" });
+          if (live && focus.current?.runId !== selected?.runId) return;
+          frame.current?.postMessage({ type: "run.result", agentId: data.agentId,
+            run: live && result?.id !== selected?.runId ? null : result, action: data.type !== "run.get" });
         } catch (failure) {
           frame.current?.postMessage({ type: "run.error", error: errorText(failure), action: data.type !== "run.get" && data.type !== "run.shared" });
         }

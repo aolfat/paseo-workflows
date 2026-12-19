@@ -1,4 +1,5 @@
 import { defineRpc } from "@getpaseo/plugin";
+import { liveRunsInput, liveRunsSchema } from "./live-runs.ts";
 import { z } from "zod";
 import { handoffInput, resumeInput, sharedRunInfoSchema, checkpointReplySchema, historyLogSchema, historyPageSchema, pendingRunsInput, pendingRunsSchema, retryDecisionSchema, runOptionsSchema, runSummarySchema } from "./run.ts";
 import { workflowSchema } from "./workflow.ts";
@@ -76,8 +77,11 @@ export const reviewDecision = defineRpc({
   output: z.object({ text: z.string(), confidence: z.number().optional() }),
 });
 
+export const listLiveRuns = defineRpc({
+  name: "runs.live", input: liveRunsInput, output: liveRunsSchema,
+});
 export const listSharedRuns = defineRpc({
-  name: "runs.shared", input: versionTarget, output: z.array(sharedRunInfoSchema),
+  name: "runs.shared", input: versionTarget.extend(liveRunsInput.shape), output: z.array(sharedRunInfoSchema),
 });
 export const resumeRun = defineRpc({
   name: "runs.resume", input: resumeInput, output: runSummarySchema,

@@ -70,6 +70,14 @@ Open **Run workflow** → **Pending workflow actions** in any Paseo chat on the 
 
 If an approval route needs the judge and Workflows cannot load its credential, the checkpoint stays pending. Restore the credential and answer the checkpoint again. If a judge request fails after the agent finishes its work, use **Retry decision** to reuse the saved evidence without repeating that work. The original completed turn must still be the agent’s latest turn.
 
+### Monitor Live Runs
+
+Choose **Workflows → Live Runs** in the sidebar, **Live Runs** in the workflow library, or **Open Live Runs** in the Command Center. The tab refreshes every three seconds while visible. Search by workflow, agent, host, step or run ID. Filter for active runs, approvals and planned handoffs, or runs that need attention.
+
+Select a row to inspect the graph saved when the run started. The current step is highlighted. Use the existing Run controls to pause a local shared run, answer a checkpoint, or resume an available run on an idle agent. Opening a row never takes ownership. Slack checkpoints show vote counts and still require the configured approvers.
+
+The list combines this host’s private runs with shared runs on the configured Redis prefix. The host column shows the last Paseo server ID recorded by the runner. Older snapshots without an ID show **Unknown host**. A lease indicates run ownership. It does not measure overall machine health. If Redis disconnects, private runs remain visible. Completed, stopped and exhausted runs are in History.
+
 ### Inspect runs and versions
 
 Open **History** in the builder to see the graph used by a run. Step through its events to inspect the prompts, input bindings, agent results, delegate activity, checkpoint receipts, and judge outcomes. Use **Review decision** on a saved outcome to examine the judge’s evidence or try a revised prompt against it.

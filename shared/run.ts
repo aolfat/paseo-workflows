@@ -162,6 +162,7 @@ export const storedRunSchema = runSummarySchema.extend({
   loops: z.record(z.string(), z.object({ items: z.array(z.json()), index: z.number().int().nonnegative() })).default({}),
   // Only shared runs carry a portable continuation. Never infer it from the redacted event log.
   shared: z.object({
+    hostId: z.string().optional(),
     revision: z.string().uuid(), execution: z.string().uuid(), cursor: z.string().nullable(),
     evidence: z.string().optional(), review: z.string().optional(),
     prompt: z.string().optional(),
